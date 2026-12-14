@@ -29,6 +29,32 @@ public class CaptureService extends Service {
   public static volatile File session;
   public static volatile String sessionName = "Ready to capture";
   public static volatile String exportStatus = "";
+
+  static boolean hasWriter(File folder) {
+    for (Track track : allTracks)
+      if (folder.equals(track.folder) && track.done.getCount() != 0) return true;
+    return false;
+  }
+
+  static volatile File lastSaved;
+
+  static void forget(File folder) {
+    if (!folder.equals(lastSaved)) return;
+    lastSaved = null;
+    exportStatus = "";
+    if (session != null || stopping) return;
+    sessionName = "Ready to capture";
+    tracks.clear();
+    allTracks.clear();
+    CaptureService service = instance;
+    if (service != null) {
+      service.callIdentity = new JSONObject();
+      service.label = "Recording";
+      service.captureWallStart = 0;
+      while (service.markers.length() > 0) service.markers.remove(0);
+    }
+  }
+
   public static volatile boolean armed;
   private boolean automatic, autoStarting;
   private int phoneState;
@@ -48,7 +74,8 @@ public class CaptureService extends Service {
   private final BroadcastReceiver screenEvents =
       new BroadcastReceiver() {
         public void onReceive(Context c, Intent i) {
-          ScopeApp.log(
+          ScopeApp.sessionLog(
+              session,
               "INFO",
               "Screen "
                   + (Intent.ACTION_SCREEN_OFF.equals(i.getAction()) ? "off" : "on")
@@ -152,10 +179,11 @@ public class CaptureService extends Service {
       mark("Notification bookmark");
       return START_NOT_STICKY;
     }
-    if (session != null) return START_NOT_STICKY;
+    if (session != null || stopping) return START_NOT_STICKY;
     String[] selected = intent.getStringArrayExtra("sources");
     if (selected == null || selected.length == 0) {
-      Notices.error(
+      Notices.sessionError(
+          session,
           "No sources selected",
           "Choose at least one source with a live signal before recording.",
           "sources");
@@ -177,7 +205,7 @@ public class CaptureService extends Service {
         projection.registerCallback(
             new MediaProjection.Callback() {
               public void onStop() {
-                ScopeApp.log("WARN", "Android revoked playback-capture consent");
+                ScopeApp.sessionLog(session, "WARN", "Android revoked playback-capture consent");
                 for (Track t : tracks.values()) if (t.publicPlayback) t.stop();
               }
             },
@@ -237,15 +265,17 @@ public class CaptureService extends Service {
       }
       writeManifest(false);
       for (String s : new LinkedHashSet<>(Arrays.asList(selected))) startTrack(s);
-      ScopeApp.log("INFO", "Session started: " + sessionName);
-      Notices.event(
+      ScopeApp.sessionLog(session, "INFO", "Session started: " + sessionName);
+      Notices.sessionEvent(
+          session,
           automatic ? "Call capture started" : "Capture started",
           selected.length + " routes requested. Check the live waveforms to confirm audio.",
           "record");
       timer.post(tick);
     } catch (Throwable e) {
-      ScopeApp.log("ERROR", "Session startup: " + ShellBridge.root(e));
-      Notices.error(
+      ScopeApp.sessionLog(session, "ERROR", "Session startup: " + ShellBridge.root(e));
+      Notices.sessionError(
+          session,
           "Recording could not start",
           CaptureProblem.of(ShellBridge.root(e)).details(ShellBridge.root(e)),
           "sources");
@@ -265,7 +295,8 @@ public class CaptureService extends Service {
             boolean data = allTracks.stream().anyMatch(t -> t.frames > 0);
             boolean pending = allTracks.stream().anyMatch(t -> t.running || t.done.getCount() != 0);
             if (!data && (!pending || elapsedMs() > 8000)) {
-              Notices.error(
+              Notices.sessionError(
+                  session,
                   "No audio recording started",
                   "None of the requested routes produced PCM. No empty session will be kept. Open"
                       + " Sources and tap a failed route for its repair steps; reconnect the helper"
@@ -275,7 +306,8 @@ public class CaptureService extends Service {
               return;
             }
             if (data && !pending) {
-              Notices.error(
+              Notices.sessionError(
+                  session,
                   "All recording sources stopped",
                   "The captured audio is being saved. Open Sources to inspect errors before"
                       + " starting another session.",
@@ -285,7 +317,8 @@ public class CaptureService extends Service {
             }
             long max = ScopeApp.prefs().getInt("maxMinutes", 0);
             if (max > 0 && elapsedMs() > max * 60000L) {
-              Notices.event(
+              Notices.sessionEvent(
+                  session,
                   "Recording limit reached",
                   "The configured session duration was reached. AudioScope is saving the audio.",
                   "library");
@@ -293,7 +326,8 @@ public class CaptureService extends Service {
               return;
             }
             if (ScopeApp.app.getExternalFilesDir(null).getUsableSpace() < 100 * 1024 * 1024L) {
-              Notices.error(
+              Notices.sessionError(
+                  session,
                   "Low storage · saving recording",
                   "Less than 100 MiB remains. Free storage before recording again.",
                   "settings");
@@ -301,7 +335,7 @@ public class CaptureService extends Service {
               return;
             }
           } catch (Throwable e) {
-            ScopeApp.log("WARN", "Checkpoint: " + e);
+            ScopeApp.sessionLog(session, "WARN", "Checkpoint: " + e);
           }
           timer.postDelayed(this, 1000);
         }
@@ -316,7 +350,8 @@ public class CaptureService extends Service {
         fallbackStage = 2;
         startTrack("voice_playback");
         startTrack("communication_input");
-        Notices.event(
+        Notices.sessionEvent(
+            session,
             "Carrier tracks quiet · checking Wi-Fi call routes",
             "Separate carrier tracks are retained. VoIP playback and Communication mic are added"
                 + " because Wi-Fi telephony may not expose its transport.",
@@ -332,15 +367,18 @@ public class CaptureService extends Service {
     if (call == null || call.everAudible) return;
     if (fallbackStage == 0) {
       fallbackStage = 1;
-      ScopeApp.log(
-          "WARN", "VOICE_CALL has no measured signal; trying uplink + downlink alongside it");
+      ScopeApp.sessionLog(
+          session,
+          "WARN",
+          "VOICE_CALL has no measured signal; trying uplink + downlink alongside it");
       startTrack("uplink");
       startTrack("downlink");
     } else if (fallbackStage == 1) {
       Track u = tracks.get("uplink"), d = tracks.get("downlink");
       if (u != null && u.everAudible && d != null && d.everAudible) return;
       fallbackStage = 2;
-      ScopeApp.log("WARN", "Trying communication playback + mic; existing tracks retained");
+      ScopeApp.sessionLog(
+          session, "WARN", "Trying communication playback + mic; existing tracks retained");
       startTrack("voice_playback");
       startTrack("communication_input");
     }
@@ -388,12 +426,15 @@ public class CaptureService extends Service {
             try {
               b.pauseSaved(targetPause);
             } catch (Exception e) {
-              ScopeApp.log("WARN", "Helper pause: " + ShellBridge.root(e));
+              ScopeApp.sessionLog(session, "WARN", "Helper pause: " + ShellBridge.root(e));
             }
         });
-    ScopeApp.log(
-        "INFO", paused ? "Session paused; capture drained, audio discarded" : "Session resumed");
-    Notices.event(
+    ScopeApp.sessionLog(
+        session,
+        "INFO",
+        paused ? "Session paused; capture drained, audio discarded" : "Session resumed");
+    Notices.sessionEvent(
+        session,
         paused ? "Recording paused" : "Recording resumed",
         paused
             ? "Audio during the pause is discarded. Use Resume in the recording notification to"
@@ -407,8 +448,9 @@ public class CaptureService extends Service {
     if (!active()) return;
     try {
       markers.put(new JSONObject().put("atMs", elapsedMs()).put("label", title));
-      ScopeApp.log("INFO", "Bookmark: " + title);
-      Notices.event("Bookmark added", title + " at " + formatTime(elapsedMs()), "record");
+      ScopeApp.sessionLog(session, "INFO", "Bookmark: " + title);
+      Notices.sessionEvent(
+          session, "Bookmark added", title + " at " + formatTime(elapsedMs()), "record");
     } catch (Exception ignored) {
     }
   }
@@ -515,12 +557,9 @@ public class CaptureService extends Service {
             if (automaticLabel && callIdentity.length() > 0)
               label = CallContext.label(callIdentity);
             writeManifest(true);
-            if (finished != null)
-              try (FileWriter w = new FileWriter(new File(finished, "events.log"))) {
-                w.write(ScopeApp.logText(""));
-              }
+            if (finished != null) ScopeApp.writeSessionEvents(finished);
           } catch (Throwable e) {
-            ScopeApp.log("ERROR", "Finalize: " + e);
+            ScopeApp.sessionLog(finished, "ERROR", "Finalize: " + e);
           }
           if (projection != null) {
             projection.stop();
@@ -543,9 +582,10 @@ public class CaptureService extends Service {
               finished.delete();
             }
           }
+          lastSaved = finished;
           session = null;
           startedNs = 0;
-          ScopeApp.log("INFO", "Recording stopped; files finalized");
+          ScopeApp.sessionLog(finished, "INFO", "Recording stopped; files finalized");
           if (finished != null && valid) {
             exportStatus = "Preparing saved audio…";
             try {
@@ -553,7 +593,8 @@ public class CaptureService extends Service {
               int published = PublicRecordings.publish(finished);
               exportStatus =
                   "Saved · " + published + " files in " + PublicRecordings.destination(finished);
-              Notices.event(
+              Notices.sessionEvent(
+                  finished,
                   "Recording saved",
                   published > 0
                       ? published
@@ -564,8 +605,9 @@ public class CaptureService extends Service {
                   "library");
             } catch (Throwable e) {
               exportStatus = "Public export needs attention";
-              ScopeApp.log("ERROR", "Export failed: " + ShellBridge.root(e));
-              Notices.error(
+              ScopeApp.sessionLog(finished, "ERROR", "Export failed: " + ShellBridge.root(e));
+              Notices.sessionError(
+                  finished,
                   "Audio saved · export needs attention",
                   "Original audio is safe in Sessions.\n\n" + ShellBridge.root(e),
                   "library");
@@ -752,13 +794,16 @@ public class CaptureService extends Service {
 
     private void reportSilenced(boolean value) {
       if (value != systemSilenced)
-        ScopeApp.log(
-            "WARN", source.id + (value ? " is silenced by Android" : " is no longer silenced"));
+        ScopeApp.sessionLog(
+            folder,
+            "WARN",
+            source.id + (value ? " is silenced by Android" : " is no longer silenced"));
       if (systemSilenced && !value) Notices.clear("source:communication_input");
       systemSilenced = value;
       if (value && !monitor && !silencingNotified) {
         silencingNotified = true;
-        Notices.error(
+        Notices.sessionError(
+            folder,
             "Android silenced Communication mic",
             "A call app owns the microphone. Connect the capture helper and enable its"
                 + " Communication mic recovery in Advanced settings. A foreground service alone"
@@ -833,7 +878,7 @@ public class CaptureService extends Service {
           if (local.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
             throw new IOException("AudioRecord not recording");
           if (source.flexiblePhone())
-            ScopeApp.log("INFO", "Any Phone Mic opened input preset " + preset);
+            ScopeApp.sessionLog(folder, "INFO", "Any Phone Mic opened input preset " + preset);
           return true;
         } catch (Exception e) {
           failure = e;
@@ -983,8 +1028,10 @@ public class CaptureService extends Service {
                 && (source.flexiblePhone() || source.systemSelectedMic())
                 && running
                 && recoveries++ < 3) {
-              ScopeApp.log(
-                  "WARN", source.title + ": reopening lost input; same recording is retained");
+              ScopeApp.sessionLog(
+                  folder,
+                  "WARN",
+                  source.title + ": reopening lost input; same recording is retained");
               local.release();
               local = null;
               if (!openLocal(b)) break;
@@ -1045,7 +1092,7 @@ public class CaptureService extends Service {
               device = BluetoothRouting.inputDescription(route);
               if (lastRouteId != route.getId()) {
                 lastRouteId = route.getId();
-                ScopeApp.log("INFO", source.id + " route: " + device);
+                ScopeApp.sessionLog(folder, "INFO", source.id + " route: " + device);
               }
             }
             AudioTimestamp ts = new AudioTimestamp();
@@ -1061,8 +1108,8 @@ public class CaptureService extends Service {
         if (running) {
           error = (source.bluetooth() ? "Bluetooth source: " : "") + ShellBridge.root(e);
           state = e instanceof SecurityException ? "BLOCKED" : "FAILED";
-          ScopeApp.log("ERROR", source.id + " • " + error);
-          if (!monitor) Notices.problem(source, error, false);
+          ScopeApp.sessionLog(folder, "ERROR", source.id + " • " + error);
+          if (!monitor) Notices.sessionProblem(folder, source, error, false);
         }
       } finally {
         running = false;
@@ -1078,7 +1125,7 @@ public class CaptureService extends Service {
           BluetoothRouting.release(bluetoothLease);
           if (!monitor && source.bluetooth()) BluetoothRouting.finishTransfer();
         } catch (Exception e) {
-          ScopeApp.log("WARN", "Bluetooth route release: " + ShellBridge.root(e));
+          ScopeApp.sessionLog(folder, "WARN", "Bluetooth route release: " + ShellBridge.root(e));
         }
         finishHelper();
         if (pipe != null)
@@ -1099,7 +1146,8 @@ public class CaptureService extends Service {
         readHelperResult();
         if (error.isEmpty()) state = "STOPPED";
         if (!monitor)
-          ScopeApp.log(
+          ScopeApp.sessionLog(
+              folder,
               "INFO",
               source.id + " stopped • " + frames + " frames • " + dropped + " dropped chunks");
         done.countDown();
@@ -1115,7 +1163,8 @@ public class CaptureService extends Service {
       }
       if (!helperSaved) wav = new WavFile(chooseWavPath(), rate, channels);
       state = "WAITING FOR SIGNAL";
-      ScopeApp.log("INFO", source.id + " started • " + rate + " Hz • " + channels + " ch");
+      ScopeApp.sessionLog(
+          folder, "INFO", source.id + " started • " + rate + " Hz • " + channels + " ch");
       consumer = new Thread(this::consume, "write-" + source.id);
       consumer.start();
     }
@@ -1171,7 +1220,7 @@ public class CaptureService extends Service {
       try {
         helperResult = new JSONObject(openedBridge.finishSaved(source.id));
       } catch (Exception e) {
-        ScopeApp.log("WARN", "Helper finalization: " + ShellBridge.root(e));
+        ScopeApp.sessionLog(folder, "WARN", "Helper finalization: " + ShellBridge.root(e));
       }
     }
 
@@ -1284,7 +1333,7 @@ public class CaptureService extends Service {
         error = ShellBridge.root(e);
         state = "FAILED";
         running = false;
-        ScopeApp.log("ERROR", source.id + " writer: " + error);
+        ScopeApp.sessionLog(folder, "ERROR", source.id + " writer: " + error);
       } finally {
         try {
           if (wav != null) wav.close();

@@ -132,7 +132,8 @@ public final class PublicRecordings {
           count++;
           continue;
         } catch (Exception e) {
-          Notices.error(
+          Notices.sessionError(
+              folder,
               "Save folder unavailable",
               "The requested folder could not be written. A copy will be saved in"
                   + " Recordings/AudioScope instead; originals remain in Sessions. Re-select your"
@@ -213,7 +214,8 @@ public final class PublicRecordings {
         manifest.put("publicMetadataUri", metadata.toString());
         persist(folder, manifest);
       } catch (Exception e) {
-        Notices.error(
+        Notices.sessionError(
+            folder,
             "Metadata copy needs attention",
             "Audio copies are safe. Session metadata remains in Sessions.\n\n"
                 + ShellBridge.root(e),

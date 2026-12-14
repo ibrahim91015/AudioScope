@@ -112,6 +112,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     if (i != null && i.hasExtra("noticeTitle")) {
       String title = i.getStringExtra("noticeTitle"), detail = i.getStringExtra("noticeDetail");
       i.removeExtra("noticeTitle");
+      i.removeExtra("noticeDetail");
       handler.post(() -> showText(title, detail));
     }
   }
@@ -1200,7 +1201,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   }
 
   private void diagnosticExport() {
-    ScopeApp.IO.execute(
+    ScopeApp.ARCHIVES.execute(
         () -> {
           try {
             File f =
@@ -1228,7 +1229,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
       toast("Stop recording before repairing files");
       return;
     }
-    ScopeApp.IO.execute(
+    ScopeApp.ARCHIVES.execute(
         () -> {
           int count = 0;
           File[] dirs = ScopeApp.sessions().listFiles(File::isDirectory);
@@ -1249,7 +1250,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   }
 
   private void selfTest() {
-    ScopeApp.IO.execute(
+    ScopeApp.ARCHIVES.execute(
         () -> {
           try {
             File d = new File(ScopeApp.sessions(), "self-test-" + System.currentTimeMillis());
@@ -1294,11 +1295,13 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
                       + " Matroska, AAC and Opus containers. These are generated test tones, not"
                       + " microphone recordings.\n");
             }
-            ScopeApp.log(
+            ScopeApp.sessionLog(
+                d,
                 "INFO",
                 "SELF-TEST PASS • WAV / stereo alignment / mix / MKA / AAC / Opus • "
                     + d.getName());
-            Notices.event(
+            Notices.sessionEvent(
+                d,
                 "Offline self-test passed",
                 "WAV, aligned stereo, mix, MKA, AAC and Opus passed. Open Sessions to hear the"
                     + " generated test tones.",

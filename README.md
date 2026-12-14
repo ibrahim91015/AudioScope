@@ -1,8 +1,10 @@
 # AudioScope
 
-An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.5.2**.
+An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.5.3**.
 
-**Android 17 candidate: 0.5.3-rc2.** Adds persistent helper reconnection, atomic identity migration, helper-side file writing for screen-off capture, and automatic cleanup of resolved notifications. Phone checks passed for screen-off call capture, notification cleanup, helper reuse and reconnection after reboot without a pairing code. See the [validation and remaining limits](docs/VALIDATION-0.5.3-rc2.md) and [candidate notes](docs/RELEASE-0.5.3-rc2.md). The sections below describe the last stable release.
+**Delete a recording** from Sessions by opening its detail page and tapping **Delete recording**. Confirm to remove the tracks, mixes, verified exported copies, metadata and related app history. See [deletion scope and recovery options](docs/RELEASE-0.5.3.md).
+
+**Android 17 support** includes persistent helper reconnection, atomic identity migration, helper-side file writing for screen-off capture, and automatic cleanup of resolved notifications. Phone checks passed for screen-off call capture, notification cleanup, helper reuse and reconnection after reboot without a pairing code. See the [validation and remaining limits](docs/VALIDATION-0.5.3-rc2.md) and [candidate notes](docs/RELEASE-0.5.3-rc2.md).
 
 ![Recording detail](docs/session-detail.png)
 
@@ -16,7 +18,7 @@ Background & offline recording adds actual USB/Wireless debugging readback, defa
 
 ![Settings](docs/settings-home-0.4.png)
 
-Read the [full CallVault comparison](docs/CALLVAULT-COMPARISON-2026-10-05.md) for settings/feature differences and a prioritized reliability, per-app detection and efficiency roadmap. [Release notes](docs/RELEASE-0.5.2.md) and [validation](docs/VALIDATION.md) describe this build.
+Read the [full CallVault comparison](docs/CALLVAULT-COMPARISON-2026-10-05.md) for settings/feature differences and a prioritized reliability, per-app detection and efficiency roadmap. See the [release notes](docs/RELEASE-0.5.3.md) and [earlier validation](docs/VALIDATION.md).
 
 ## Record and compare
 

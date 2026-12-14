@@ -109,6 +109,11 @@ public final class StorageFolders {
     }
   }
 
+  static void scanRemoved(Uri document) {
+    if ("com.android.externalstorage.documents".equals(document.getAuthority()))
+      scan(document, null);
+  }
+
   public static void scan(Uri document, String mime) {
     try {
       String[] id = DocumentsContract.getDocumentId(document).split(":", 2);
@@ -124,8 +129,9 @@ public final class StorageFolders {
         MediaScannerConnection.scanFile(
             ScopeApp.app,
             new String[] {file.getPath()},
-            new String[] {mime},
+            mime == null ? null : new String[] {mime},
             (path, uri) -> {
+              if (mime == null) return;
               ScopeApp.log(
                   "INFO",
                   uri == null

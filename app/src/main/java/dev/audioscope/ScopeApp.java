@@ -15,6 +15,8 @@ public class ScopeApp extends Application {
   public static volatile ICaptureBridge bridge;
   public static volatile String backend = "Not connected";
   public static final ExecutorService IO = Executors.newCachedThreadPool();
+  // Serialize deletion with user-initiated archive, repair, rename and diagnostic writes.
+  static final ExecutorService ARCHIVES = Executors.newSingleThreadExecutor();
   private static final ArrayDeque<String> logs = new ArrayDeque<>();
   public static final Handler MAIN = new Handler(Looper.getMainLooper());
   public static final SourceMonitor monitor = new SourceMonitor();
@@ -230,12 +232,18 @@ public class ScopeApp extends Application {
     if (!label.contains("Shizuku")) EmbeddedAdb.paired();
     MAIN.post(() -> HelperConnectionService.start(app));
     if (CaptureService.armed && !CaptureService.active())
-      IO.execute(() -> {
-        try {
-          incoming.arm("voice_playback", prefs().getInt("rate", 48000),
-              prefs().getInt("channels", 1), prefs().getInt("uidFilter", -1));
-        } catch (Exception e) { log("WARN", "Reconnected auto-call prearm: " + ShellBridge.root(e)); }
-      });
+      IO.execute(
+          () -> {
+            try {
+              incoming.arm(
+                  "voice_playback",
+                  prefs().getInt("rate", 48000),
+                  prefs().getInt("channels", 1),
+                  prefs().getInt("uidFilter", -1));
+            } catch (Exception e) {
+              log("WARN", "Reconnected auto-call prearm: " + ShellBridge.root(e));
+            }
+          });
     log("INFO", "Connected via " + label);
     Notices.event(
         "Capture helper connected",
@@ -398,7 +406,13 @@ public class ScopeApp extends Application {
     return app.getSharedPreferences("settings", 0);
   }
 
-  public static synchronized void log(String level, String message) {
+  public static void log(String level, String message) {
+    sessionLog(null, level, message);
+  }
+
+  static synchronized void sessionLog(File folder, String level, String message) {
+    if (folder != null)
+      message = "[" + folder.getName() + "] " + message.replace('\n', ' ').replace('\r', ' ');
     String s =
         new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date())
             + "  "
@@ -407,7 +421,7 @@ public class ScopeApp extends Application {
             + message;
     logs.add(s);
     while (logs.size() > 1500) logs.remove();
-    android.util.Log.i("AudioScope", s);
+    if (folder == null && !message.contains("/sessions/")) android.util.Log.i("AudioScope", s);
     if (app != null) {
       File file = new File(app.getFilesDir(), "events.log");
       if (file.length() > 2 * 1024 * 1024) {
@@ -419,6 +433,21 @@ public class ScopeApp extends Application {
         w.write(s + "\n");
       } catch (IOException ignored) {
       }
+    }
+  }
+
+  static synchronized void forget(RecordingHistory history) throws IOException {
+    for (String name : new String[] {"events.previous.log", "events.log"})
+      history.clean(new File(app.getFilesDir(), name));
+    List<String> retained = history.filter(new ArrayList<>(logs));
+    logs.clear();
+    logs.addAll(retained);
+  }
+
+  static synchronized void writeSessionEvents(File folder) throws IOException {
+    try (FileWriter w = new FileWriter(new File(folder, "events.log"))) {
+      for (String line : logs)
+        if (line.contains("[" + folder.getName() + "] ")) w.write(TimeDisplay.log(line) + "\n");
     }
   }
 

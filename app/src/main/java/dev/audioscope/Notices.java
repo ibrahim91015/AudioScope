@@ -3,6 +3,7 @@ package dev.audioscope;
 import android.app.*;
 import android.content.*;
 import android.os.Bundle;
+import java.io.*;
 import java.util.*;
 import org.json.*;
 
@@ -47,12 +48,21 @@ public final class Notices {
   }
 
   public static void event(String title, String detail, String screen) {
-    post("events", title, detail, screen, false, null, NotificationPolicy.topic(title));
+    sessionEvent(null, title, detail, screen);
+  }
+
+  static void sessionEvent(File folder, String title, String detail, String screen) {
+    post(folder, "events", title, detail, screen, false, null, NotificationPolicy.topic(title));
   }
 
   public static void problem(Source source, String error, boolean explicit) {
+    sessionProblem(null, source, error, explicit);
+  }
+
+  static void sessionProblem(File folder, Source source, String error, boolean explicit) {
     CaptureProblem p = CaptureProblem.of(error);
     post(
+        folder,
         "problems",
         source.title + ": " + p.title,
         p.details(error),
@@ -63,7 +73,11 @@ public final class Notices {
   }
 
   public static void error(String title, String detail, String screen) {
-    post("problems", title, detail, screen, true, null, NotificationPolicy.topic(title));
+    sessionError(null, title, detail, screen);
+  }
+
+  static void sessionError(File folder, String title, String detail, String screen) {
+    post(folder, "problems", title, detail, screen, true, null, NotificationPolicy.topic(title));
   }
 
   public static void clear(String topic) {
@@ -112,7 +126,38 @@ public final class Notices {
     }
   }
 
+  static synchronized void forget(RecordingHistory target) throws Exception {
+    JSONArray old = new JSONArray(ScopeApp.prefs().getString("noticeHistory", "[]"));
+    JSONArray keep = new JSONArray();
+    for (int i = 0; i < old.length(); i++) {
+      JSONObject n = old.getJSONObject(i);
+      if (!target.matches(
+          n.optString("session"), n.optString("title"), n.optString("detail"), n.optLong("time")))
+        keep.put(n);
+    }
+    if (old.length() != keep.length()
+        && !ScopeApp.prefs().edit().putString("noticeHistory", keep.toString()).commit())
+      throw new IOException();
+    NotificationManager manager = ScopeApp.app.getSystemService(NotificationManager.class);
+    for (android.service.notification.StatusBarNotification posted :
+        manager.getActiveNotifications()) {
+      if (posted.getId() < 1000) continue;
+      Notification n = posted.getNotification();
+      Bundle b = n.extras;
+      if (target.matches(
+          b.getString("audioscope.session", ""),
+          b.getString(Notification.EXTRA_TITLE, ""),
+          b.getString(Notification.EXTRA_BIG_TEXT, ""),
+          posted.getPostTime())) {
+        manager.cancel(posted.getId());
+        if (n.contentIntent != null) n.contentIntent.cancel();
+      }
+    }
+    last.keySet().removeIf(k -> k.contains(target.id));
+  }
+
   private static synchronized void post(
+      File folder,
       String channel,
       String title,
       String detail,
@@ -131,7 +176,12 @@ public final class Notices {
     try {
       JSONArray history = new JSONArray(ScopeApp.prefs().getString("noticeHistory", "[]"));
       JSONArray trimmed = new JSONArray();
-      trimmed.put(new JSONObject().put("time", now).put("title", title).put("detail", detail));
+      trimmed.put(
+          new JSONObject()
+              .put("session", folder == null ? null : folder.getName())
+              .put("time", now)
+              .put("title", title)
+              .put("detail", detail));
       for (int i = 0; i < Math.min(49, history.length()); i++) trimmed.put(history.get(i));
       ScopeApp.prefs().edit().putString("noticeHistory", trimmed.toString()).apply();
     } catch (Exception ignored) {
@@ -143,6 +193,7 @@ public final class Notices {
     PendingIntent open = open(c, screen, title, detail, id);
     Bundle extras = new Bundle();
     extras.putString("audioscope.topic", topic);
+    if (folder != null) extras.putString("audioscope.session", folder.getName());
     Notification notification =
         new Notification.Builder(c, channel)
             .setSmallIcon(R.drawable.ic_notification)

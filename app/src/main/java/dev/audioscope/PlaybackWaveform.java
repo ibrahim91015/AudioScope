@@ -36,7 +36,9 @@ public final class PlaybackWaveform extends View {
                   }
                 });
           } catch (Exception e) {
-            ScopeApp.log("WARN", "Waveform: " + e);
+            if (wav.exists() && !RecordingDeletion.busy(wav.getParentFile()))
+              ScopeApp.sessionLog(
+                  wav.getParentFile(), "WARN", "Waveform: " + e.getClass().getSimpleName());
           }
         });
   }
@@ -60,6 +62,8 @@ public final class PlaybackWaveform extends View {
       in.readFully(header);
       long samples = info.frames * info.channels;
       for (long i = 0; i < samples; i++) {
+        if ((i & 65535) == 0 && RecordingDeletion.busy(wav.getParentFile()))
+          throw new IOException();
         short v = (short) (in.readUnsignedByte() | (in.readByte() << 8));
         int index = (int) Math.min(bins - 1, i * bins / Math.max(1, samples));
         result[index] = Math.max(result[index], Math.abs((int) v) / 32768f);
@@ -68,10 +72,13 @@ public final class PlaybackWaveform extends View {
     float max = .015f;
     for (float p : result) max = Math.max(max, p);
     for (int i = 0; i < bins; i++) result[i] /= max;
-    try (DataOutputStream out = new DataOutputStream(new FileOutputStream(cache))) {
-      out.writeLong(wav.length());
-      out.writeLong(wav.lastModified());
-      for (float p : result) out.writeFloat(p);
+    synchronized (RecordingDeletion.CACHES) {
+      if (!wav.isFile() || RecordingDeletion.busy(wav.getParentFile())) return result;
+      try (DataOutputStream out = new DataOutputStream(new FileOutputStream(cache))) {
+        out.writeLong(wav.length());
+        out.writeLong(wav.lastModified());
+        for (float p : result) out.writeFloat(p);
+      }
     }
     return result;
   }

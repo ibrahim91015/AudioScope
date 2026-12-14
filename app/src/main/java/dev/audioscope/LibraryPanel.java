@@ -23,6 +23,7 @@ public final class LibraryPanel {
   private final LinearLayout host;
   private final List<PlayerRow> players = new ArrayList<>();
   private boolean clock24;
+  private long revision;
 
   private static final class PlayerRow {
     File file;
@@ -57,6 +58,11 @@ public final class LibraryPanel {
   }
 
   private void render() {
+    revision = RecordingDeletion.revision;
+    if (selectedSession != null && !selectedSession.isDirectory()) {
+      activity.finish();
+      return;
+    }
     clock24 = TimeDisplay.twentyFour();
     host.removeAllViews();
     players.clear();
@@ -76,7 +82,7 @@ public final class LibraryPanel {
     host.addView(
         text(
             selectedSession == null
-                ? "Tap a recording to open all tracks."
+                ? "Tap a recording to play, share, rename or delete it."
                 : "Tap or drag a waveform to seek. Each source is a separate track.",
             13,
             Ui.MUTED));
@@ -86,12 +92,17 @@ public final class LibraryPanel {
         selectedSession == null
             ? ScopeApp.sessions().listFiles(File::isDirectory)
             : new File[] {selectedSession};
+    if (folders != null)
+      folders =
+          Arrays.stream(folders)
+              .filter(
+                  f ->
+                      !f.equals(CaptureService.session)
+                          && (new File(f, ".deleting").exists() || hasAudio(f)))
+              .toArray(File[]::new);
     if (folders == null || folders.length == 0) {
       host.addView(
-          text(
-              "Your recordings will appear here and in Files → Recordings → AudioScope.",
-              16,
-              Ui.MUTED));
+          text("No saved recordings yet. Finished recordings will appear here.", 16, Ui.MUTED));
       return;
     }
     Arrays.sort(folders, Comparator.comparingLong(LibraryPanel::sessionTime).reversed());
@@ -99,7 +110,7 @@ public final class LibraryPanel {
       File folder = folders[i];
       if (folder.equals(CaptureService.session)) continue;
       File[] wavs = folder.listFiles((d, n) -> n.endsWith(".wav"));
-      if (wavs == null || Arrays.stream(wavs).noneMatch(f -> f.length() > 44)) continue;
+      if (wavs == null) continue;
       LinearLayout c = Ui.card(activity);
       JSONObject manifest = new JSONObject();
       try {
@@ -113,6 +124,13 @@ public final class LibraryPanel {
       title.setOnClickListener(v -> open(folder));
       title.setContentDescription("Open recording " + title.getText());
       c.setOnClickListener(v -> open(folder));
+      boolean pending = RecordingDeletion.busy(folder);
+      if (pending || new File(folder, ".deleting").exists()) {
+        c.addView(text(pending ? "Deleting recording…" : "Deletion interrupted", 14, Ui.MUTED));
+        if (!pending) c.addView(deleteButton(folder, title.getText().toString(), manifest));
+        host.addView(c);
+        continue;
+      }
       int count = (int) Arrays.stream(wavs).filter(f -> f.length() > 44).count();
       c.addView(
           text(
@@ -164,13 +182,19 @@ public final class LibraryPanel {
               "Share session",
               false,
               () ->
-                  ScopeApp.IO.execute(
+                  ScopeApp.ARCHIVES.execute(
                       () -> {
                         try {
+                          if (!available(folder)) return;
                           File zip = Exports.zip(folder);
-                          ScopeApp.MAIN.post(() -> actions.share(zip));
+                          ScopeApp.MAIN.post(
+                              () -> {
+                                if (available(folder)
+                                    && !activity.isDestroyed()
+                                    && !activity.isFinishing()) actions.share(zip);
+                              });
                         } catch (Exception e) {
-                          Notices.error("Share failed", e.toString(), "library");
+                          Notices.sessionError(folder, "Share failed", e.toString(), "library");
                         }
                       }));
       LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1);
@@ -182,9 +206,115 @@ public final class LibraryPanel {
       right.leftMargin = dp(4);
       buttons.addView(files, right);
       c.addView(buttons);
+      c.addView(deleteButton(folder, title.getText().toString(), manifest));
       host.addView(c);
       host.addView(SessionMetadata.view(activity, folder, manifest));
     }
+  }
+
+  private static boolean available(File folder) {
+    return folder.isDirectory()
+        && !RecordingDeletion.busy(folder)
+        && !new File(folder, ".deleting").exists();
+  }
+
+  private static boolean hasAudio(File folder) {
+    File[] tracks = folder.listFiles((dir, name) -> name.endsWith(".wav"));
+    return tracks != null && Arrays.stream(tracks).anyMatch(f -> f.length() > 44);
+  }
+
+  private MaterialButton deleteButton(File folder, String label, JSONObject manifest) {
+    MaterialButton delete =
+        Ui.button(
+            activity,
+            "Delete recording",
+            false,
+            () -> {
+              AlertDialog confirm =
+                  new AlertDialog.Builder(activity)
+                      .setTitle("Delete recording?")
+                      .setMessage(
+                          label
+                              + "\n"
+                              + TimeDisplay.full(
+                                  manifest.optLong("timestampUnixMs", sessionTime(folder)))
+                              + "\n\n"
+                              + "This permanently removes all tracks, mixes, bookmarks, metadata,"
+                              + " cached shares, related logs and alerts. It also deletes verified"
+                              + " copies in Files and your selected save folder.\n\n"
+                              + "Copies you shared or moved elsewhere may remain. This can’t be"
+                              + " undone.")
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Delete", (d, w) -> delete(folder, false))
+                      .show();
+              confirm.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Ui.RED);
+            });
+    delete.setTextColor(Ui.RED);
+    delete.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff402531));
+    LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+    p.topMargin = dp(10);
+    delete.setLayoutParams(p);
+    return delete;
+  }
+
+  private void delete(File folder, boolean localOnly) {
+    RecordingDeletion.request(
+        folder,
+        localOnly,
+        result -> {
+          if (activity.isDestroyed() || activity.isFinishing()) return;
+          switch (result) {
+            case DELETED:
+            case LOCAL_ONLY:
+              Toast.makeText(
+                      activity,
+                      result == RecordingDeletion.Result.DELETED
+                          ? "Recording deleted"
+                          : "Local recording deleted. Check Files for remaining copies.",
+                      Toast.LENGTH_LONG)
+                  .show();
+              if (selectedSession != null) activity.finish();
+              else render();
+              break;
+            case BUSY:
+              actions.details(
+                  "Recording is busy", "Wait for recording or saving to finish and try again.");
+              break;
+            case EXPORT_BLOCKED:
+              render();
+              new AlertDialog.Builder(activity)
+                  .setTitle("Couldn’t verify every copy")
+                  .setMessage(
+                      "The local recording is still here. A file may have changed, its metadata may"
+                          + " be missing, or Android may have blocked access. Reconnect storage or"
+                          + " choose the original folder again in Settings, then retry.\n\n"
+                          + "Deleting locally leaves any remaining external copies for you to"
+                          + " remove in Files and discards their links.")
+                  .setNegativeButton("Cancel", null)
+                  .setPositiveButton("Retry", (d, w) -> delete(folder, false))
+                  .setNeutralButton(
+                      "Delete locally…",
+                      (d, w) ->
+                          new AlertDialog.Builder(activity)
+                              .setTitle("Delete local data only?")
+                              .setMessage(
+                                  "Permanently remove the session, logs and export links? Any"
+                                      + " remaining copies in Files will stay there.")
+                              .setNegativeButton("Cancel", null)
+                              .setPositiveButton("Delete locally", (x, y) -> delete(folder, true))
+                              .show())
+                  .show();
+              break;
+            case INCOMPLETE:
+              render();
+              actions.details(
+                  "Deletion incomplete",
+                  "Some files may already be gone. Check storage access, then retry from"
+                      + " Sessions.");
+              break;
+          }
+        });
+    if (RecordingDeletion.busy(folder)) render();
   }
 
   private void open(File folder) {
@@ -299,7 +429,7 @@ public final class LibraryPanel {
   }
 
   public void update() {
-    if (clock24 != TimeDisplay.twentyFour()) {
+    if (revision != RecordingDeletion.revision || clock24 != TimeDisplay.twentyFour()) {
       render();
       return;
     }
@@ -357,9 +487,10 @@ public final class LibraryPanel {
             (dialog, which) -> {
               String label = name.getText().toString().trim();
               if (label.isEmpty()) return;
-              ScopeApp.IO.execute(
+              ScopeApp.ARCHIVES.execute(
                   () -> {
                     try {
+                      if (!available(folder)) return;
                       File metadata = new File(folder, "session.json");
                       JSONObject manifest = new JSONObject(Exports.read(metadata));
                       manifest.put("label", label);
@@ -429,7 +560,8 @@ public final class LibraryPanel {
                       }
                       ScopeApp.MAIN.post(this::render);
                     } catch (Exception e) {
-                      Notices.error("Rename needs attention", e.toString(), "library");
+                      Notices.sessionError(
+                          folder, "Rename needs attention", e.toString(), "library");
                     }
                   });
             })

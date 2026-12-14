@@ -78,8 +78,10 @@ public final class Exports {
           try {
             encode(f, codec, bitrate);
           } catch (Throwable e) {
-            ScopeApp.log("ERROR", "Codec export " + f.getName() + ": " + ShellBridge.root(e));
-            Notices.error(
+            ScopeApp.sessionLog(
+                folder, "ERROR", "Codec export " + f.getName() + ": " + ShellBridge.root(e));
+            Notices.sessionError(
+                folder,
                 "Encoded copy could not be created",
                 "The original WAV is safe in Sessions and will be published instead. Try another"
                     + " format or bitrate for the next recording.\n\n"
@@ -95,7 +97,8 @@ public final class Exports {
             try {
               encode(f, codec, bitrate);
             } catch (Throwable e) {
-              ScopeApp.log("ERROR", "Codec export " + name + ": " + ShellBridge.root(e));
+              ScopeApp.sessionLog(
+                  folder, "ERROR", "Codec export " + name + ": " + ShellBridge.root(e));
             }
         }
     } finally {

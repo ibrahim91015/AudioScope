@@ -71,8 +71,12 @@ public final class PlaybackService extends Service {
       return START_NOT_STICKY;
     }
     startForeground(71, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-    if ("PLAY_FILE".equals(a)) load(new File(i.getStringExtra("file")));
-    else if ("TOGGLE".equals(a)) {
+    if ("PLAY_FILE".equals(a)) {
+      File selected = new File(i.getStringExtra("file"));
+      if (!selected.isFile() || RecordingDeletion.busy(selected.getParentFile())) {
+        if (file == null) stopSelf();
+      } else load(selected);
+    } else if ("TOGGLE".equals(a)) {
       if (playing) pause();
       else resume();
     } else if ("BACK".equals(a)) seek(position - 10000);
@@ -118,7 +122,9 @@ public final class PlaybackService extends Service {
           });
       player.setOnErrorListener(
           (p, w, e) -> {
-            Notices.error(
+            if (token != generation) return true;
+            Notices.sessionError(
+                file == null ? null : file.getParentFile(),
                 "Audio could not play",
                 "The selected file could not be decoded ("
                     + w
@@ -132,7 +138,8 @@ public final class PlaybackService extends Service {
       player.prepareAsync();
       updateNotification();
     } catch (Exception e) {
-      Notices.error("Playback failed", e.toString(), "library");
+      Notices.sessionError(
+          file == null ? null : file.getParentFile(), "Playback failed", e.toString(), "library");
       stopSelf();
     }
   }
@@ -151,7 +158,8 @@ public final class PlaybackService extends Service {
                 })
             .build();
     if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-      Notices.event(
+      Notices.sessionEvent(
+          file == null ? null : file.getParentFile(),
           "Playback waiting for audio focus",
           "Another call or app is using audio. Try Play after it finishes.",
           "library");
@@ -165,7 +173,8 @@ public final class PlaybackService extends Service {
       playing = true;
       updateNotification();
     } catch (Exception e) {
-      Notices.error("Playback failed", e.toString(), "library");
+      Notices.sessionError(
+          file == null ? null : file.getParentFile(), "Playback failed", e.toString(), "library");
     }
   }
 
@@ -289,12 +298,27 @@ public final class PlaybackService extends Service {
             .putExtra("file", selected.getPath()));
   }
 
+  static void stopFor(File folder) {
+    PlaybackService service = instance;
+    if (service == null || file == null || !folder.equals(file.getParentFile())) return;
+    service.generation++;
+    service.releasePlayer();
+    file = null;
+    playing = ready = false;
+    duration = position = 0;
+    service.session.setMetadata(null);
+    service.session.setActive(false);
+    service.stopForeground(STOP_FOREGROUND_REMOVE);
+    service.stopSelf();
+  }
+
   private void releasePlayer() {
     if (player != null) {
       player.release();
       player = null;
     }
     if (focus != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(focus);
+    focus = null;
   }
 
   public void onDestroy() {

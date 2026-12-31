@@ -121,9 +121,11 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     if ("settings".equals(screen)) settingsPage = "home";
     if (screen != null)
       tab =
-          screen.equals("sources")
-              ? 5
-              : screen.equals("library") ? 1 : screen.equals("settings") ? 4 : 0;
+          "speakr".equals(screen) && SpeakrAccount.enabled()
+              ? 6
+              : screen.equals("sources")
+                  ? 5
+                  : screen.equals("library") ? 1 : screen.equals("settings") ? 4 : 0;
   }
 
   private void showNotice(Intent i) {
@@ -141,10 +143,22 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     b.putString("settingsPage", settingsPage);
   }
 
+  @Override
+  public void onStart() {
+    super.onStart();
+    SpeakrJobs.visible(true);
+  }
+
+  @Override
+  public void onStop() {
+    SpeakrJobs.visible(false);
+    super.onStop();
+  }
+
   public void onResume() {
     super.onResume();
     foreground = true;
-    if (SpeakrAccount.ready()) SpeakrJobs.schedule();
+
     Notices.reconcile();
     ScopeApp.app.ensureCallObserver();
     HelperConnectionService.start(this);
@@ -169,6 +183,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   }
 
   public void onPause() {
+
     super.onPause();
     foreground = false;
     monitors.disable();

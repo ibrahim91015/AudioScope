@@ -19,7 +19,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
   }
 
   private SpeakrQueue() {
-    super(ScopeApp.app, "speakr.db", null, 1);
+    super(ScopeApp.app, "speakr.db", null, 2);
+    setWriteAheadLoggingEnabled(true);
   }
 
   public void onConfigure(SQLiteDatabase db) {
@@ -33,13 +34,22 @@ final class SpeakrQueue extends SQLiteOpenHelper {
         "CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,uri TEXT NOT"
             + " NULL UNIQUE,title TEXT,bytes INTEGER,modified INTEGER,stamp INTEGER,state"
             + " TEXT,message TEXT DEFAULT '',hash TEXT DEFAULT '',remote INTEGER DEFAULT 0,tries"
-            + " INTEGER DEFAULT 0,nonce TEXT DEFAULT '')");
+            + " INTEGER DEFAULT 0,nonce TEXT DEFAULT '',notBefore INTEGER NOT NULL DEFAULT 0)");
     db.execSQL("CREATE INDEX states ON files(state,id)");
+    indexes(db);
     db.execSQL("CREATE INDEX hashes ON files(hash)");
   }
 
+  private void indexes(SQLiteDatabase db) {
+    db.execSQL("CREATE INDEX IF NOT EXISTS roots ON files(source)");
+    db.execSQL("CREATE INDEX IF NOT EXISTS due ON files(state,notBefore)");
+    db.execSQL("CREATE INDEX IF NOT EXISTS dispatch ON files(state,tries,id)");
+  }
+
   public void onUpgrade(SQLiteDatabase db, int oldVersion, int version) {
-    throw new IllegalStateException();
+    if (oldVersion == 1)
+      db.execSQL("ALTER TABLE files ADD COLUMN notBefore INTEGER NOT NULL DEFAULT 0");
+    indexes(db);
   }
 
   static final class Item {
@@ -131,6 +141,23 @@ final class SpeakrQueue extends SQLiteOpenHelper {
     return rows;
   }
 
+  List<Item> available(long now, int limit) {
+    List<Item> items = new ArrayList<>();
+    try (Cursor c =
+        getReadableDatabase()
+            .rawQuery(
+                "SELECT * FROM files WHERE state='Queued' AND notBefore<=? ORDER BY tries,id LIMIT"
+                    + " ?",
+                new String[] {Long.toString(now), Integer.toString(limit)})) {
+      while (c.moveToNext()) items.add(new Item(c));
+    }
+    return items;
+  }
+
+  long earliest() {
+    return value("SELECT coalesce(min(notBefore),-1) FROM files WHERE state='Queued'");
+  }
+
   Item next() {
     try (Cursor c =
         getReadableDatabase()
@@ -170,7 +197,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
             "SELECT count(*) FROM files WHERE uri=? AND state IN ('Review','Skipped','Failed')",
             uri)
         == 0) return false;
-    change("UPDATE files SET state='Queued',tries=0,message='',nonce='' WHERE uri=?", uri);
+    change(
+        "UPDATE files SET state='Queued',tries=0,notBefore=0,message='',nonce='' WHERE uri=?", uri);
     return true;
   }
 
@@ -186,7 +214,7 @@ final class SpeakrQueue extends SQLiteOpenHelper {
 
   void queue(Item item, boolean force) {
     change(
-        "UPDATE files SET state='Queued',message='',tries=0,nonce=? WHERE id=?",
+        "UPDATE files SET state='Queued',message='',tries=0,notBefore=0,nonce=? WHERE id=?",
         force ? UUID.randomUUID().toString().substring(0, 12) : item.force,
         item.id);
     SpeakrJobs.schedule();

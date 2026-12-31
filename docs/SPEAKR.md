@@ -1,4 +1,4 @@
-# Speakr uploads in AudioScope 0.6.0
+# Speakr uploads in AudioScope 0.6.1
 
 AudioScope starts with Speakr disabled. Open **Settings → Speakr uploads** and enable **Show Speakr tab**. Tools moves into the app header so the five bottom navigation labels still fit.
 
@@ -17,6 +17,16 @@ AudioScope seals the credentials with an Android Keystore key. It refuses redire
 - **Automatic folders** — This separate opt-in includes matching files already present by default. Turn on **Only new or modified files** first to set a cutoff. Mark a location **Manual scans only** to keep it out of automatic scans. Avoid overlapping roots because a parent can still include a child. Selecting your public recording folder can include individual microphone or call tracks. Selecting video formats transfers the whole file.
 
 Manual scans add new items to **Review**. Automatic scans leave reviewed, skipped and previously processed entries alone while the path, size and modification date are unchanged. Unknown sizes are skipped. Automatic folder scans also skip missing modification dates and defer files less than one minute old. File comparisons cannot reliably detect replacements with identical size and timestamps.
+
+## Performance and background delivery
+
+Open **Settings → Speakr uploads → Upload performance**. Choose one to four simultaneous transfers. The default is two. Start with one on a slow server or try three or four on a fast local connection. Identical hashes are checked one at a time to prevent simultaneous duplicate submissions.
+
+- Opening AudioScope starts eligible uploads directly. A pending Android job no longer blocks the visible app. A data sync foreground service can continue an active batch after leaving the app. The ongoing notification shows progress, remaining files and a Pause action. Tap the notification to open Speakr. Resume from the tab. Allow the Speakr uploads notification category to see progress.
+- Android handles unattended wake-ups. Wi-Fi and charging rules apply to both visible and scheduled transfers. Scanning and uploading can overlap. Folder scans commit groups of files so transfers can begin before a large scan finishes. Overdue automatic scans also run when AudioScope opens.
+- Temporary errors delay only the affected item. Retries become eligible after 15, 30 and 60 seconds. Android may delay actual execution further. A retry starts the file again. Permanent failures stay in Failed for review.
+- **Developer · foreground only** bypasses Android upload jobs, scheduled scans and the upload service. AudioScope keeps its local queue, checks for due scans while visible, and interrupts work when the last AudioScope screen closes. Leave the app visible to complete a large transfer.
+- **Transfer rules → Skip short recordings** is off by default. Set **Minimum length** to a positive whole number of seconds, initially 60. AudioScope checks the file before sending it, including already queued items. A file exactly at the limit qualifies. Shorter files go to Skipped. Files with unreadable duration go to Failed. Lowering or disabling the filter does not automatically send past skips. Requeue them manually.
 
 ## Transfer behavior
 

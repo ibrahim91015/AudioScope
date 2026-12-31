@@ -23,6 +23,20 @@ final class SpeakrScan {
   static volatile String progress = "";
   static volatile int generation;
   private final int ticket = generation;
+  volatile boolean cancelled;
+  private long chargeChecked;
+  private boolean powerReady;
+
+  private boolean powerAllowed() {
+    if (!background) return true;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (chargeChecked == 0 || now - chargeChecked >= 500) {
+      chargeChecked = now;
+      powerReady = SpeakrJobs.charging();
+    }
+    return powerReady;
+  }
+
   private int found, skipped, errors, seen;
   private String only;
   private final boolean background;
@@ -34,7 +48,10 @@ final class SpeakrScan {
   }
 
   boolean valid() {
-    return ticket == generation
+    return !cancelled
+        && ticket == generation
+        && (!SpeakrJobs.directOnly() || SpeakrJobs.visible())
+        && powerAllowed()
         && SpeakrAccount.enabled()
         && (!background || !prefs().getBoolean("paused", false));
   }
@@ -54,12 +71,12 @@ final class SpeakrScan {
   static void folder(String root) {
     SpeakrScan scan = new SpeakrScan(false);
     scan.only = root;
-    ScopeApp.IO.execute(() -> scan.run(false, true));
+    SpeakrJobs.scans.execute(() -> scan.run(false, true));
   }
 
   static void manual(boolean mixes) {
     SpeakrScan scan = new SpeakrScan(false);
-    ScopeApp.IO.execute(
+    SpeakrJobs.scans.execute(
         () -> {
           scan.run(mixes, !mixes);
           SpeakrJobs.schedule();
@@ -76,6 +93,9 @@ final class SpeakrScan {
           for (File folder : dirs) {
             if (!valid()) break;
             if (folder.getName().startsWith("self-test-")) continue;
+            if (SpeakrQueue.db()
+                    .value("SELECT count(*) FROM files WHERE source=?", "mix:" + folder.getName())
+                > 0) continue;
             try {
               mix(folder, false);
             } catch (Exception e) {
@@ -110,6 +130,10 @@ final class SpeakrScan {
 
   static void saved(File folder) {
     if (!SpeakrAccount.ready() || !prefs().getBoolean("calls", false)) return;
+    if (SpeakrJobs.directOnly() && !SpeakrJobs.visible()) {
+      prefs().edit().remove("automaticTime").apply();
+      return;
+    }
     try {
       new SpeakrScan(true).mix(folder, true);
       SpeakrJobs.schedule();
@@ -138,9 +162,10 @@ final class SpeakrScan {
   }
 
   void mix(File folder, boolean explicit) throws Exception {
-    if ((!background && CaptureService.stopping && folder.equals(CaptureService.lastSaved))
-        || folder.equals(CaptureService.session)
-        || (!explicit && CaptureService.stopping && folder.equals(CaptureService.lastSaved))
+    if (folder.equals(CaptureService.session)
+        || (!(background && explicit)
+            && CaptureService.stopping
+            && folder.equals(CaptureService.lastSaved))
         || new File(folder, ".deleting").exists()
         || RecordingDeletion.busy(folder)) return;
     JSONObject data = new JSONObject(Exports.read(new File(folder, "session.json")));
@@ -206,7 +231,42 @@ final class SpeakrScan {
         });
   }
 
+  private record Candidate(String uri, String name, long size, long modified) {}
+
+  private void flush(String root, List<Candidate> batch) {
+    if (batch.isEmpty() || !valid()) return;
+    int added = 0;
+    SpeakrQueue q = SpeakrQueue.db();
+    synchronized (q) {
+      if (!valid()) return;
+      android.database.sqlite.SQLiteDatabase sql = q.getWritableDatabase();
+      sql.beginTransactionNonExclusive();
+      try {
+        for (Candidate file : batch) {
+          if (!valid()) return;
+          added +=
+              q.add(
+                  root,
+                  file.uri,
+                  file.name,
+                  file.size,
+                  file.modified,
+                  file.modified > 0 ? file.modified : System.currentTimeMillis(),
+                  background);
+        }
+        sql.setTransactionSuccessful();
+      } finally {
+        sql.endTransaction();
+        batch.clear();
+      }
+    }
+    if (background && added > 0 && (found == 0 || found / 128 != (found + added) / 128))
+      SpeakrJobs.schedule();
+    found += added;
+  }
+
   void walk(String root) throws Exception {
+    List<Candidate> batch = new ArrayList<>(48);
     Uri tree = Uri.parse(root);
     ArrayDeque<String> dirs = new ArrayDeque<>();
     Set<String> visited = new HashSet<>();
@@ -255,23 +315,18 @@ final class SpeakrScan {
             skipped++;
             continue;
           }
-          synchronized (SpeakrQueue.db()) {
-            if (!valid()) return;
-            found +=
-                SpeakrQueue.db()
-                    .add(
-                        root,
-                        DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(),
-                        name,
-                        size,
-                        date,
-                        date > 0 ? date : System.currentTimeMillis(),
-                        background);
-          }
+          batch.add(
+              new Candidate(
+                  DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(),
+                  name,
+                  size,
+                  date));
+          if (batch.size() >= 48) flush(root, batch);
         }
       } catch (SecurityException | IllegalArgumentException e) {
         errors++;
       }
+      flush(root, batch);
     }
   }
 }

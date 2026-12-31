@@ -112,13 +112,27 @@ public final class SessionActivity extends androidx.appcompat.app.AppCompatActiv
     startActivity(Intent.createChooser(i, "Share recording"));
   }
 
+  @Override
+  public void onStart() {
+    super.onStart();
+    SpeakrJobs.visible(true);
+  }
+
+  @Override
+  public void onStop() {
+    SpeakrJobs.visible(false);
+    super.onStop();
+  }
+
   public void onResume() {
     super.onResume();
+
     handler.post(update);
   }
 
   public void onPause() {
     handler.removeCallbacks(update);
+
     super.onPause();
   }
 }

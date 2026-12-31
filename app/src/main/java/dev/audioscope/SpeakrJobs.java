@@ -2,23 +2,61 @@ package dev.audioscope;
 
 import static dev.audioscope.SpeakrAccount.*;
 import static dev.audioscope.SpeakrQueue.*;
+import static dev.audioscope.SpeakrTransfer.active;
 
 import android.app.job.*;
 import android.content.*;
 import android.net.*;
-import android.os.BatteryManager;
-import java.io.*;
+import android.os.*;
+import java.util.*;
 import java.util.concurrent.*;
-import org.json.*;
 
-/** JobScheduler persists constraints across restarts. A stopped work item stays queued. */
+/** A pending OS job is a wake-up request, never ownership of the queue. */
 public final class SpeakrJobs extends JobService {
   private static final int SCAN = 6101, SEND = 6102, NOW = 6103;
-  private static final ExecutorService serial = Executors.newSingleThreadExecutor();
-  private static volatile Run current;
-  static volatile String progress = "";
-  static volatile int percent;
-  static volatile long activeId;
+  static final ExecutorService scans = Executors.newSingleThreadExecutor();
+  private static final Handler main = ScopeApp.MAIN;
+  private static final Runnable pump = SpeakrJobs::dispatch;
+  private static final Map<Integer, JobParameters> running = new HashMap<>();
+  private static SpeakrJobs service;
+  private static volatile int screens;
+  private static SpeakrScan currentScan;
+  private static long sendDeadline = Long.MAX_VALUE;
+  private static long lastReport;
+  private static volatile String status = "Ready";
+  private static boolean schedulingError;
+
+  static boolean directOnly() {
+    return prefs().getBoolean("directOnly", false);
+  }
+
+  static boolean allowed() {
+    return ready() && !prefs().getBoolean("paused", false);
+  }
+
+  static boolean busy() {
+    return !active.isEmpty();
+  }
+
+  static boolean visible() {
+    return screens > 0;
+  }
+
+  static boolean charging() {
+    return !prefs().getBoolean("charging", false)
+        || ScopeApp.app.getSystemService(BatteryManager.class).isCharging();
+  }
+
+  static void visible(boolean on) {
+    screens = Math.max(0, screens + (on ? 1 : -1));
+    if (!ready()) return;
+    if (!visible() && directOnly()) {
+      cancelScan();
+      SpeakrScan.generation++;
+      SpeakrTransfer.reset();
+    }
+    schedule();
+  }
 
   private static JobScheduler scheduler() {
     return ScopeApp.app.getSystemService(JobScheduler.class);
@@ -30,32 +68,93 @@ public final class SpeakrJobs extends JobService {
         .setRequiresCharging(prefs().getBoolean("charging", false));
   }
 
-  static boolean allowed() {
-    return ready() && !prefs().getBoolean("paused", false);
-  }
-
-  static synchronized void reset() {
+  static void reset() {
     SpeakrScan.generation++;
-    Run run = current;
-    if (run != null) run.cancel();
-    scheduler().cancel(SCAN);
-    scheduler().cancel(SEND);
-    scheduler().cancel(NOW);
+    SpeakrTransfer.reset();
+    main.removeCallbacks(pump);
+    cancelScan();
+    status = "Ready";
+
+    sendDeadline = Long.MAX_VALUE;
+    running.clear();
+    for (int id : new int[] {SCAN, SEND, NOW}) scheduler().cancel(id);
+    SpeakrTransferService.finish();
     revision.incrementAndGet();
   }
 
-  static synchronized void now() {
-    if (allowed() && SpeakrScan.automatic() && scheduler().getPendingJob(NOW) == null)
-      scheduler().schedule(job(NOW).setMinimumLatency(1).build());
+  static void schedule() {
+    if (!ready()) return;
+    main.removeCallbacks(pump);
+    main.post(pump);
   }
 
-  static synchronized void schedule() {
-    if (!allowed()) return;
+  private static void enqueue(JobInfo.Builder b) {
+    try {
+      schedulingError = scheduler().schedule(b.build()) != JobScheduler.RESULT_SUCCESS;
+    } catch (RuntimeException refused) {
+      schedulingError = true;
+    }
+  }
+
+  static void now() {
+    if (!allowed() || !SpeakrScan.automatic()) return;
+    if (visible() && charging()) startScan(null);
+    else if (!directOnly() && scheduler().getPendingJob(NOW) == null)
+      enqueue(job(NOW).setMinimumLatency(1));
+    else if (directOnly()) prefs().edit().remove("automaticTime").apply();
+    schedule();
+  }
+
+  private static void cancelScan() {
+    if (currentScan != null) currentScan.cancelled = true;
+    currentScan = null;
+  }
+
+  private static void startScan(JobParameters owner) {
+    if (currentScan != null) {
+      if (owner != null) finishJob(owner, false);
+      return;
+    }
+    SpeakrScan scan = new SpeakrScan(true);
+    currentScan = scan;
+    scans.execute(
+        () -> {
+          boolean retry = false;
+          try {
+            if (scan.valid() && charging()) {
+              scan.run(prefs().getBoolean("calls", false), prefs().getBoolean("folders", false));
+              if (scan.valid())
+                prefs().edit().putLong("automaticTime", System.currentTimeMillis()).apply();
+            }
+          } catch (RuntimeException e) {
+            retry = true;
+          } finally {
+            boolean again = retry;
+            main.post(
+                () -> {
+                  if (currentScan == scan) currentScan = null;
+                  if (owner != null) finishJob(owner, again);
+                  schedule();
+                });
+          }
+        });
+  }
+
+  private static void arm(long due) {
+    if (directOnly()) return;
     if (SpeakrScan.automatic() && scheduler().getPendingJob(SCAN) == null)
-      scheduler().schedule(job(SCAN).setPeriodic(prefs().getInt("interval", 60) * 60000L).build());
-    if (db().value("SELECT count(*) FROM files WHERE state='Queued'") == 0
-        || scheduler().getPendingJob(SEND) != null) return;
-    JobInfo.Builder b = job(SEND).setBackoffCriteria(30000, JobInfo.BACKOFF_POLICY_EXPONENTIAL);
+      enqueue(job(SCAN).setPeriodic(prefs().getInt("interval", 60) * 60000L));
+    if (running.containsKey(SEND)) return;
+    JobInfo pending = scheduler().getPendingJob(SEND);
+    if (due < 0) {
+      if (pending != null) scheduler().cancel(SEND);
+      sendDeadline = Long.MAX_VALUE;
+      return;
+    }
+    long now = System.currentTimeMillis();
+    if (pending != null && (sendDeadline <= now || sendDeadline <= due)) return;
+    JobInfo.Builder b = job(SEND).setBackoffCriteria(15000, JobInfo.BACKOFF_POLICY_EXPONENTIAL);
+    if (due > now) b.setMinimumLatency(due - now);
     if (prefs().getBoolean("wifi", true)) {
       b.setRequiredNetwork(
           new NetworkRequest.Builder()
@@ -63,17 +162,18 @@ public final class SpeakrJobs extends JobService {
               .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
               .build());
     } else b.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
-    scheduler().schedule(b.build());
+    enqueue(b);
+    sendDeadline = due;
   }
 
   static String waiting(Network n) {
     if (!ready()) return "Connect in Settings";
     if (prefs().getBoolean("paused", false)) return "Paused";
-    if (prefs().getBoolean("charging", false)
-        && !ScopeApp.app.getSystemService(BatteryManager.class).isCharging())
-      return "Waiting for charging";
+    if (!charging()) return "Waiting for charging";
     NetworkCapabilities caps =
-        ScopeApp.app.getSystemService(ConnectivityManager.class).getNetworkCapabilities(n);
+        n == null
+            ? null
+            : ScopeApp.app.getSystemService(ConnectivityManager.class).getNetworkCapabilities(n);
     if (prefs().getBoolean("wifi", true)
         && (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)))
       return "Waiting for Wi-Fi";
@@ -83,188 +183,130 @@ public final class SpeakrJobs extends JobService {
   }
 
   static void cancelMissing() {
-    Run run = current;
-    if (run != null && activeId > 0 && !db().queued(activeId) && run.api != null) run.api.cancel();
+    for (SpeakrTransfer t : active.values()) if (!db().queued(t.item.id)) t.cancel();
+    schedule();
   }
 
-  private final ConcurrentHashMap<Integer, Run> jobs = new ConcurrentHashMap<>();
+  static int percent() {
+    long weighted = 0, total = 0;
+    for (SpeakrTransfer t : active.values()) {
+      total += t.item.size;
+      if (t.phase.equals("Uploading") || t.phase.equals("Awaiting receipt"))
+        weighted += t.item.size * t.percent;
+    }
+    return (int) (weighted / Math.max(1, total));
+  }
 
-  public boolean onStartJob(JobParameters params) {
-    if (!allowed()) return false;
-    Run run = new Run(params);
-    jobs.put(params.getJobId(), run);
-    serial.execute(run);
+  static String description() {
+    if (!allowed()) return "Paused";
+    if (!busy()) return status;
+    int sending = 0;
+    for (SpeakrTransfer t : active.values()) if (t.phase.equals("Uploading")) sending++;
+    if (active.size() == 1)
+      for (SpeakrTransfer t : active.values())
+        return t.phase + (sending == 1 ? " · " + t.percent + "%" : "…");
+    return active.size() + " active · " + sending + " sending · " + percent() + "%";
+  }
+
+  private static void dispatch() {
+    main.removeCallbacks(pump);
+    if (!allowed()) {
+      SpeakrTransferService.finish();
+      return;
+    }
+    boolean direct = directOnly();
+    long now = System.currentTimeMillis();
+    if (visible()
+        && charging()
+        && SpeakrScan.automatic()
+        && currentScan == null
+        && now - prefs().getLong("automaticTime", 0) >= prefs().getInt("interval", 60) * 60000L)
+      startScan(null);
+    JobParameters job = running.get(SEND);
+    Network n = job == null ? null : job.getNetwork();
+    if (n == null || !waiting(n).isEmpty())
+      n = ScopeApp.app.getSystemService(ConnectivityManager.class).getActiveNetwork();
+    long due = db().earliest();
+    String block = waiting(n);
+    boolean host = visible() || !direct && (job != null || SpeakrTransferService.instance != null);
+    for (SpeakrTransfer t : active.values()) {
+      if (!host
+          || !waiting(t.network).isEmpty()
+          || SystemClock.elapsedRealtime() - t.activity > 125000) t.cancel();
+    }
+    if (due >= 0 && due <= now && block.isEmpty() && host) {
+      int limit = Math.max(1, Math.min(4, prefs().getInt("parallel", 2)));
+      if (active.size() < limit) {
+        for (Item item : db().available(now, limit + active.size())) {
+          if (active.size() >= limit) break;
+          SpeakrTransfer.start(item, n);
+        }
+      }
+    }
+    if (busy() && !direct && host) {
+      if (visible()) SpeakrTransferService.begin();
+      if (SystemClock.elapsedRealtime() - lastReport >= 1000 || lastReport == 0) {
+        lastReport = SystemClock.elapsedRealtime();
+        long left = db().value("SELECT COUNT(*) FROM files WHERE state='Queued'");
+        SpeakrTransferService.report(description() + " · " + left + " left", percent());
+      }
+    } else if (!busy()) {
+      lastReport = 0;
+      SpeakrTransferService.finish();
+      if (job != null) {
+        boolean again = due >= 0;
+        finishJob(job, again);
+        if (again) sendDeadline = due > now ? due : 0;
+      }
+    }
+    arm(due);
+    status =
+        due < 0
+            ? "Ready"
+            : !block.isEmpty()
+                ? block
+                : due > now
+                    ? "Retry in " + ((due - now + 999) / 1000) + " s"
+                    : schedulingError && !host
+                        ? "Background scheduling unavailable · open AudioScope"
+                        : host ? "Starting uploads…" : "Waiting for Android";
+    if (visible() || busy()) main.postDelayed(pump, busy() ? 1000 : due >= 0 ? 2500 : 15000);
+  }
+
+  private static void finishJob(JobParameters p, boolean retry) {
+    if (running.remove(p.getJobId(), p) && service != null)
+      service.jobFinished(p, retry && allowed() && !directOnly());
+  }
+
+  @Override
+  public boolean onStartJob(JobParameters p) {
+    if (!allowed() || directOnly()) return false;
+    service = this;
+    running.put(p.getJobId(), p);
+    if (p.getJobId() != SEND)
+      main.post(
+          () -> {
+            if (running.get(p.getJobId()) == p) startScan(p);
+          });
+    else schedule();
     return true;
   }
 
-  public boolean onStopJob(JobParameters params) {
-    Run r = jobs.remove(params.getJobId());
-    if (r != null) r.cancel();
-    return allowed() && params.getJobId() == SEND;
+  @Override
+  public boolean onStopJob(JobParameters p) {
+    // Android can deliver a different parcel instance when stopping the same job.
+    if (running.remove(p.getJobId()) != null && p.getJobId() != SEND) cancelScan();
+    schedule();
+    return allowed() && !directOnly() && p.getJobId() != SCAN;
   }
 
-  final class Run implements Runnable {
-    final int ticket = SpeakrScan.generation;
-    final JobParameters params;
-    final Network network;
-    volatile SpeakrApi api;
-    volatile boolean stopped;
-    long checked;
-
-    Run(JobParameters p) {
-      params = p;
-      network = p.getNetwork();
+  @Override
+  public void onDestroy() {
+    if (service == this) {
+      service = null;
+      running.clear();
+      schedule();
     }
-
-    void cancel() {
-      stopped = true;
-      if (api != null) api.cancel();
-      if (params.getJobId() != SEND) SpeakrScan.generation++;
-    }
-
-    public void run() {
-      boolean retry = false;
-      current = this;
-      try {
-        if (stopped || !allowed() || ticket != SpeakrScan.generation) return;
-        if (params.getJobId() != SEND) {
-          new SpeakrScan(true)
-              .run(prefs().getBoolean("calls", false), prefs().getBoolean("folders", false));
-        } else retry = upload();
-      } catch (Exception e) {
-        retry = true;
-      } finally {
-        current = null;
-        activeId = 0;
-        progress = "";
-        revision.incrementAndGet();
-        boolean again = retry;
-        ScopeApp.MAIN.post(
-            () -> {
-              if (jobs.remove(params.getJobId(), this)) {
-                if (params.getJobId() != SEND && !stopped) schedule();
-                jobFinished(params, again && !stopped && allowed());
-                if (!again && !stopped) ScopeApp.MAIN.postDelayed(SpeakrJobs::schedule, 1200);
-              }
-            });
-      }
-    }
-
-    void check(Item item, long total, String phase) throws IOException {
-      if (ticket != SpeakrScan.generation || stopped || api != null && api.stopped)
-        throw new InterruptedIOException();
-      long now = android.os.SystemClock.elapsedRealtime();
-      if (total == 0 || now - checked > 400) {
-        checked = now;
-        if (!allowed() || !waiting(network).isEmpty() || !db().queued(item.id))
-          throw new InterruptedIOException();
-        percent = (int) Math.min(100, total * 100 / Math.max(1, item.size));
-        progress = phase + " · " + Math.min(100, total * 100 / Math.max(1, item.size)) + "%";
-      }
-      if (total > item.size) throw new SpeakrApi.Problem("File grew. Scan again.", false);
-    }
-
-    boolean upload() throws Exception {
-      if (!waiting(network).isEmpty()) return true;
-      boolean verified = false;
-      while (!stopped && allowed()) {
-        Item item = db().next();
-        if (item == null) return false;
-        activeId = item.id;
-        revision.incrementAndGet();
-        try {
-          if (api == null) {
-            try {
-              api = new SpeakrApi(load(), network);
-            } catch (Exception e) {
-              throw new SpeakrApi.Problem("Reconnect your account in Settings.", false);
-            }
-          }
-          check(item, 0, "Connecting");
-          if (!verified) {
-            if (!api.verify().equals(prefs().getString("account", "")))
-              throw new SpeakrApi.Problem("Server account changed. Reconnect in Settings.", false);
-            verified = true;
-          }
-          String hash;
-          try (InputStream in = item.open()) {
-            long[] length = {0};
-            hash =
-                SpeakrApi.transfer(
-                    in,
-                    null,
-                    n -> {
-                      length[0] = n;
-                      check(item, n, "Checking");
-                    });
-            if (length[0] != item.size)
-              throw new SpeakrApi.Problem("File size changed. Scan again.", false);
-          }
-          check(item, 0, "Checking duplicates");
-          if (item.force.isEmpty()) {
-            long existing =
-                db().value(
-                        "SELECT COALESCE(MAX(remote),0) FROM files WHERE hash=? AND remote>0 AND"
-                            + " state IN ('Uploaded','Duplicate')",
-                        hash);
-            if (existing == 0 && prefs().getBoolean("remote", true)) {
-              existing = api.find(hash, "audioscope");
-              if (existing == 0 && item.ext().equals("wav") && prefs().getBoolean("zoom", true))
-                existing = api.find(hash, "zoom-recorder");
-            }
-            if (existing > 0) {
-              db().finish(item, hash, existing, true);
-              continue;
-            }
-          }
-          check(item, 0, "Uploading");
-          JSONObject receipt = api.send(item, hash, n -> check(item, n, "Uploading"));
-          db().finish(
-                  item,
-                  hash,
-                  receipt.getLong("id"),
-                  receipt.optBoolean("duplicate_replay")
-                      || receipt.optBoolean("idempotent_replay"));
-        } catch (Exception e) {
-          if (ticket != SpeakrScan.generation || stopped || !allowed()) return false;
-          if (!db().queued(item.id)) {
-            api = null;
-            verified = false;
-            continue;
-          }
-          if (!waiting(network).isEmpty()) return true;
-          boolean retry = e instanceof IOException;
-          String msg = "Connection interrupted";
-          if (e instanceof SpeakrApi.Problem p) {
-            msg = p.getMessage();
-            retry = p.retry;
-          } else if (e instanceof FileNotFoundException || e instanceof SecurityException) {
-            msg = "File unavailable. Reconnect the folder or scan again.";
-            retry = false;
-          } else if (e instanceof javax.net.ssl.SSLException) {
-            msg = "HTTPS verification failed.";
-            retry = false;
-          } else if (e instanceof JSONException) {
-            msg = "Unexpected Speakr API response.";
-            retry = false;
-          }
-          boolean again = retry && item.tries < 3;
-          db().change(
-                  "UPDATE files SET state=?,message=?,tries=tries+1 WHERE id=? AND state='Queued'",
-                  again ? "Queued" : "Failed",
-                  msg + (again ? " · retry " + (item.tries + 1) + "/3" : ""),
-                  item.id);
-          if (again) return true;
-          if (!verified) {
-            db().change("UPDATE files SET state='Failed',message=? WHERE state='Queued'", msg);
-            return false;
-          }
-        } finally {
-          activeId = 0;
-          progress = "";
-        }
-      }
-      return false;
-    }
+    super.onDestroy();
   }
 }

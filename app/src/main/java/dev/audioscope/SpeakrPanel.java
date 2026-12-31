@@ -30,7 +30,8 @@ final class SpeakrPanel {
   int seen = -1, page;
   String filter;
   long next;
-  boolean pending;
+  boolean pending, displayedPause;
+  private final Map<Long, TextView> live = new HashMap<>();
 
   SpeakrPanel(MainActivity a, LinearLayout b, Runnable render, Runnable setup, Runnable open) {
     this.a = a;
@@ -96,6 +97,7 @@ final class SpeakrPanel {
                 if (key.equals("enabled") && on && prefs().getBoolean("calls", false))
                   e.putLong("since", System.currentTimeMillis());
                 if (key.equals("calls") && on) e.putLong("since", System.currentTimeMillis());
+                if ((key.equals("calls") || key.equals("folders")) && on) e.remove("automaticTime");
                 e.apply();
                 if (key.equals("enabled")) render.run();
                 SpeakrJobs.schedule();
@@ -283,7 +285,12 @@ final class SpeakrPanel {
                   .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
               String name = DocumentsContract.getTreeDocumentId(uri);
               roots.add(uri.toString());
-              prefs().edit().putStringSet("roots", roots).putString(uri.toString(), name).apply();
+              prefs()
+                  .edit()
+                  .putStringSet("roots", roots)
+                  .putString(uri.toString(), name)
+                  .remove("automaticTime")
+                  .apply();
               render.run();
               SpeakrJobs.schedule();
             } catch (Exception ex) {
@@ -447,6 +454,30 @@ final class SpeakrPanel {
             + " video.");
     choice(
         dirs, "Scan interval", "interval", 60, new int[] {15, 30, 60, 180, 360, 720, 1440}, " min");
+    LinearLayout speed = group("Upload performance");
+    choice(speed, "Simultaneous uploads", "parallel", 2, new int[] {1, 2, 3, 4}, "");
+    info(
+        speed,
+        "Two files at a time by default. Higher settings use more bandwidth and may increase server"
+            + " load. Transfers started here can continue with a progress notification.");
+    button(
+        speed,
+        "Upload notification settings",
+        () -> {
+          SpeakrTransferService.notification("Preparing uploads…", -1);
+          a.startActivity(
+              new Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                  .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, a.getPackageName())
+                  .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "speakr"));
+        });
+    toggle(
+        speed,
+        "directOnly",
+        false,
+        "Developer · foreground only",
+        "Bypass Android scheduling for Speakr. Scans and transfers run only while AudioScope is"
+            + " open. Leaving the app interrupts unfinished files, which restart when you return."
+            + " Wi-Fi and charging rules still apply.");
     LinearLayout limits = group("Transfer rules");
     toggle(
         limits,
@@ -460,6 +491,15 @@ final class SpeakrPanel {
         false,
         "Only while charging",
         "Wait for charging before automatic scans and uploads.");
+    toggle(
+        limits,
+        "shortFilter",
+        false,
+        "Skip short recordings",
+        "Check the actual length before sending, including files already queued. Short files appear"
+            + " in Skipped. Unreadable durations stay local under Failed.");
+    button(
+        limits, "Minimum length · " + prefs().getInt("seconds", 60) + " seconds", this::duration);
     choice(
         limits,
         "Maximum file size",
@@ -548,6 +588,38 @@ final class SpeakrPanel {
         });
   }
 
+  private void duration() {
+    LinearLayout fields = column(a);
+    info(
+        fields,
+        "Enter whole seconds. A recording exactly this long is eligible. Previously skipped files"
+            + " can be queued again manually.");
+    EditText value = input("Seconds", false);
+    value.setInputType(InputType.TYPE_CLASS_NUMBER);
+    value.setText(Integer.toString(prefs().getInt("seconds", 60)));
+    value.selectAll();
+    fields.addView(value);
+    dialog(
+        "Minimum length",
+        fields,
+        () -> {
+          int seconds;
+          try {
+            seconds = Integer.parseInt(value.getText().toString().trim());
+          } catch (NumberFormatException e) {
+            seconds = 0;
+          }
+          if (seconds < 1) {
+            toast("Enter a positive whole number of seconds.");
+            return;
+          }
+          SpeakrJobs.reset();
+          prefs().edit().putInt("seconds", seconds).apply();
+          SpeakrJobs.schedule();
+          render.run();
+        });
+  }
+
   void choice(LinearLayout g, String title, String key, int def, int[] values, String unit) {
     String[] names = new String[values.length];
     int selected = 0;
@@ -630,7 +702,16 @@ final class SpeakrPanel {
             + (prefs().getBoolean("charging", false) ? " · Charging only" : "")
             + (prefs().getBoolean("calls", false) ? " · Auto calls" : "")
             + (prefs().getBoolean("folders", false) ? " · Auto folders" : ""));
-    boolean pause = prefs().getBoolean("paused", false);
+    info(
+        hero,
+        (SpeakrJobs.directOnly() ? "Foreground only" : "Background enabled")
+            + " · "
+            + prefs().getInt("parallel", 2)
+            + " simultaneous"
+            + (prefs().getBoolean("shortFilter", false)
+                ? " · minimum " + prefs().getInt("seconds", 60) + " s"
+                : ""));
+    boolean pause = displayedPause = prefs().getBoolean("paused", false);
     button(
         hero,
         pause ? "Resume uploads" : "Pause uploads",
@@ -658,7 +739,7 @@ final class SpeakrPanel {
           "Run automatic rules now",
           () -> {
             SpeakrJobs.now();
-            toast("Scan requested. Android will apply your charging rule.");
+            toast("Scan requested. Your charging rule applies.");
           });
     summary = text("", 13, MUTED);
     scan.addView(summary);
@@ -691,14 +772,18 @@ final class SpeakrPanel {
   void update() {
     if (items == null || android.os.SystemClock.elapsedRealtime() < next) return;
     next = android.os.SystemClock.elapsedRealtime() + 700;
-    String wait =
-        SpeakrJobs.waiting(a.getSystemService(ConnectivityManager.class).getActiveNetwork());
-    String current = SpeakrJobs.progress;
-    if (!current.isEmpty()) wait = current;
-    if (wait.isEmpty()) wait = db().next() == null ? "Ready" : "Queued with Android";
-    status.setText(wait);
-    bar.setVisibility(current.isEmpty() ? View.GONE : View.VISIBLE);
-    bar.setProgress(SpeakrJobs.percent);
+    boolean paused = prefs().getBoolean("paused", false);
+    if (paused != displayedPause) {
+      render.run();
+      return;
+    }
+    status.setText(SpeakrJobs.description());
+    bar.setVisibility(SpeakrJobs.busy() ? View.VISIBLE : View.GONE);
+    bar.setProgress(SpeakrJobs.percent());
+    for (Map.Entry<Long, TextView> row : live.entrySet()) {
+      SpeakrTransfer t = SpeakrTransfer.active.get(row.getKey());
+      if (t != null) row.getValue().setText(t.phase + " · " + t.percent + "%");
+    }
     long time = prefs().getLong("scanTime", 0);
     summary.setText(
         SpeakrScan.running.get()
@@ -708,6 +793,7 @@ final class SpeakrPanel {
     if (seen == rev) return;
     seen = rev;
     items.removeAllViews();
+    live.clear();
     Map<String, Integer> count = new HashMap<>();
     try (Cursor c =
         db().getReadableDatabase()
@@ -753,12 +839,13 @@ final class SpeakrPanel {
               + android.text.format.Formatter.formatFileSize(a, item.size)
               + "\n"
               + TimeDisplay.date(item.date));
-      box.addView(
+      TextView state =
           text(
-              (item.id == SpeakrJobs.activeId ? "In progress" : item.state)
-                  + (item.remote > 0 ? " · Speakr #" + item.remote : ""),
+              item.state + (item.remote > 0 ? " · Speakr #" + item.remote : ""),
               14,
-              item.state.equals("Failed") ? RED : accent));
+              item.state.equals("Failed") ? RED : accent);
+      live.put(item.id, state);
+      box.addView(state);
       if (!item.message.isBlank()) info(box, item.message);
       box.setFocusable(true);
       box.setOnClickListener(v -> actions(item));
@@ -795,7 +882,8 @@ final class SpeakrPanel {
         "Queue",
         () -> {
           db().change(
-                  "UPDATE files SET state='Queued',tries=0,message='' WHERE state=? AND id<=?",
+                  "UPDATE files SET state='Queued',tries=0,notBefore=0,message='' WHERE state=? AND"
+                      + " id<=?",
                   state,
                   lastId);
           SpeakrJobs.schedule();

@@ -613,6 +613,7 @@ public class CaptureService extends Service {
                   "library");
             }
           }
+          if (finished != null && valid) SpeakrScan.saved(finished);
           timer.post(
               () -> {
                 stopping = false;

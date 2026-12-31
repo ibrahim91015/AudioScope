@@ -112,6 +112,7 @@ final class RecordingDeletion {
       if (manifest.lastModified() >= end && manifest.lastModified() - end < 120000)
         end = manifest.lastModified();
       RecordingHistory history = new RecordingHistory(id, start, end + 2000);
+      SpeakrQueue.removeSession(folder, data);
       ScopeApp.forget(history);
       history.cleanSnapshots(root, folder);
       Notices.forget(history);

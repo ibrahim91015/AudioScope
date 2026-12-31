@@ -174,6 +174,23 @@ public final class LibraryPanel {
         host.addView(c);
         continue;
       }
+      if (SpeakrAccount.ready() && SpeakrScan.preferred(folder, manifest) != null)
+        c.addView(
+            Ui.button(
+                activity,
+                "Send mix to Speakr",
+                false,
+                () ->
+                    new AlertDialog.Builder(activity)
+                        .setTitle("Queue this mix?")
+                        .setMessage(
+                            "Send one finished mix to "
+                                + SpeakrAccount.prefs().getString("account", "Speakr")
+                                + " using your upload rules. The server copy will remain if you"
+                                + " delete this session.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Queue", (d, w) -> SpeakrScan.one(folder, activity))
+                        .show()));
       c.addView(Ui.button(activity, "Rename recording", false, () -> rename(folder)));
       LinearLayout buttons = Ui.row(activity);
       MaterialButton share =
@@ -242,7 +259,7 @@ public final class LibraryPanel {
                               + "This permanently removes all tracks, mixes, bookmarks, metadata,"
                               + " cached shares, related logs and alerts. It also deletes verified"
                               + " copies in Files and your selected save folder.\n\n"
-                              + "Copies you shared or moved elsewhere may remain. This can’t be"
+                              + "Speakr uploads and other shared copies may remain. This can’t be"
                               + " undone.")
                       .setNegativeButton("Cancel", null)
                       .setPositiveButton("Delete", (d, w) -> delete(folder, false))

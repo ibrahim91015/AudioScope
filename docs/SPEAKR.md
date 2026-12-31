@@ -1,0 +1,33 @@
+# Speakr uploads in AudioScope 0.6.0
+
+AudioScope starts with Speakr disabled. Open **Settings → Speakr uploads** and enable **Show Speakr tab**. Tools moves into the app header so the five bottom navigation labels still fit.
+
+## Connect a server
+
+Use **Enter server & tokens** with the HTTPS base address and a Speakr API token with read and upload scopes. For Pangolin, enter the shareable link token ID and access token. Leave both blank for a direct connection. If you have a private encrypted setup file, use **Import encrypted setup** instead. Confirm the host before verification. The connection check reads the current API token and user profile over your active network. It sends no audio.
+
+AudioScope seals the credentials with an Android Keystore key. It refuses redirects. Changing accounts resets local selections, automatic rules and queue history. Disconnect clears local Speakr settings, credentials and history. Switching the tab off pauses jobs and preserves the setup. Neither action changes the server.
+
+## Choose what to send
+
+- **One recording** — Open Sessions, select the recording and tap **Send mix to Speakr**. This requires a finished mono or carrier mix. The default is WAV. Prefer encoded mix uses an existing M4A or WebM when available.
+- **Past mixes** — Use **Scan saved mixes**. Review files, tap an entry to queue or skip it, or queue all files awaiting review across all pages.
+- **Future calls** — Enable **Upload new automatic calls** to queue the preferred mix for calls recorded automatically after opt-in. Manually started recordings are excluded. If a session has no mix, use its exported tracks through a selected folder.
+- **Other audio** — Add one or more folders in the Android document picker. Select extensions, maximum file size and whether to include subfolders. Run a manual scan of one or all selected folders. No all-files permission is required. Some storage roots and app-private locations cannot be selected.
+- **Automatic folders** — This separate opt-in includes matching files already present by default. Turn on **Only new or modified files** first to set a cutoff. Mark a location **Manual scans only** to keep it out of automatic scans. Avoid overlapping roots because a parent can still include a child. Selecting your public recording folder can include individual microphone or call tracks. Selecting video formats transfers the whole file.
+
+Manual scans add new items to **Review**. Automatic scans leave reviewed, skipped and previously processed entries alone while the path, size and modification date are unchanged. Unknown sizes are skipped. Automatic folder scans also skip missing modification dates and defer files less than one minute old. File comparisons cannot reliably detect replacements with identical size and timestamps.
+
+## Transfer behavior
+
+Wi-Fi only starts on and charging only starts off. Choose a scan interval from 15 minutes to one day, or request **Run automatic rules now**. Android JobScheduler manages the timing and can delay jobs under battery restrictions. A force-stopped app may need reopening. The SQLite queue persists across process restarts. Interrupted transfers restart the file. Retries use backoff and a stable idempotency key. No partial-byte resume is advertised.
+
+Queue states include Review, Queued, Failed, Uploaded, Duplicate and Skipped. Tap an item for actions. **Uploaded** means Speakr returned a recording ID. Transcription is a separate server task. Pause stops current work and preserves the queue. Changing scan filters does not cancel queued transfers. Remove a folder to discard its queue entries, or skip individual items.
+
+AudioScope compares SHA-256 hashes against successful local entries. Optional server checks look up AudioScope references and previous Zoom WAV import references before sending. Unrelated imports may lack these identifiers. Server-side duplicate settings can also affect results. Choose **Upload another copy** to request a separate recording. Removing an entry from history lets future scans discover it again.
+
+Uploads include the original file bytes, date and content reference. Default names omit local titles. Embedded metadata inside the original file is retained. Enable local titles only if caller names or filenames should be sent. A destination folder must already exist if specified. Server folder permissions, token defaults and server processing settings still apply. Deleting a local recording leaves copies already accepted by Speakr in place.
+
+## Design references
+
+The optional feature uses native Android scheduling and folder grants. The design drew on Immich’s [background upload service](https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/mobile/lib/services/background_upload.service.dart), [backup candidate selection](https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/mobile/lib/infrastructure/repositories/backup.repository.dart) and [backup options](https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/mobile/lib/domain/models/config/backup_config.dart). The server interface follows [Speakr’s versioned API](https://github.com/murtaza-nasir/speakr/blob/v0.12.21/src/api/api_v1.py).

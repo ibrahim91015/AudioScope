@@ -28,6 +28,24 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   private final SourceMonitor monitors = ScopeApp.monitor;
   private SourcePanel sourcePanel;
   private LibraryPanel libraryPanel;
+  private SpeakrPanel speakr;
+
+  private SpeakrPanel uploads() {
+    return new SpeakrPanel(
+        this,
+        body,
+        this::render,
+        () -> {
+          tab = 4;
+          settingsPage = "speakr";
+          render();
+        },
+        () -> {
+          tab = 6;
+          render();
+        });
+  }
+
   private String setupAction;
   private boolean launching;
   private EditText recordingName;
@@ -126,6 +144,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   public void onResume() {
     super.onResume();
     foreground = true;
+    if (SpeakrAccount.ready()) SpeakrJobs.schedule();
     Notices.reconcile();
     ScopeApp.app.ensureCallObserver();
     HelperConnectionService.start(this);
@@ -237,6 +256,9 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     sourceFormats.clear();
     sourcePanel = null;
     libraryPanel = null;
+    speakr = null;
+    boolean cloud = SpeakrAccount.enabled();
+    if (!cloud && tab == 6) tab = 0;
     logView = null;
     inspectView = null;
     if (tab != 5) monitors.disable();
@@ -265,6 +287,16 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     TextView name = text("AudioScope", 19, INK);
     name.setTypeface(null, Typeface.BOLD);
     head.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+    if (cloud)
+      head.addView(
+          button(
+              "Tools",
+              CARD,
+              () -> {
+                tab = 3;
+                render();
+              }),
+          new LinearLayout.LayoutParams(-2, -2));
     Button history = button("Alerts", CARD, this::notificationHistory);
     history.setContentDescription("Notification history");
     head.addView(history, new LinearLayout.LayoutParams(-2, -2));
@@ -309,9 +341,15 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
       R.drawable.ic_tools,
       R.drawable.ic_settings
     };
+    if (cloud) {
+      labels[3] = "Speakr";
+      ids[3] = 6;
+      icons[3] = R.drawable.ic_speakr;
+    }
     for (int n = 0; n < ids.length; n++)
       bottom.getMenu().add(0, 100 + ids[n], n, labels[n]).setIcon(icons[n]);
-    bottom.setSelectedItemId(100 + (tab == 2 ? 3 : tab));
+    if (cloud && (tab == 2 || tab == 3)) bottom.getMenu().setGroupCheckable(0, false, false);
+    else bottom.setSelectedItemId(100 + (tab == 2 ? 3 : tab));
     bottom.setOnItemSelectedListener(
         item -> {
           int next = item.getItemId() - 100;
@@ -347,6 +385,10 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
         break;
       case 4:
         settings();
+        break;
+      case 6:
+        speakr = uploads();
+        speakr.dashboard();
         break;
       case 5:
         sources();
@@ -750,6 +792,11 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
 
   protected void onActivityResult(int r, int result, Intent data) {
     super.onActivityResult(r, result, data);
+    if (r == SpeakrPanel.IMPORT || r == SpeakrPanel.TREE) {
+      if (result == RESULT_OK && data != null && data.getData() != null)
+        uploads().picked(r, data.getData());
+      return;
+    }
     if (r == 40 && result == RESULT_OK && data != null && data.getData() != null) {
       try {
         StorageFolders.remember(data.getData(), data.getFlags());
@@ -847,6 +894,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
               monitors.refresh();
             }
           }
+          if (tab == 6 && speakr != null) speakr.update();
           if (tab == 1 && libraryPanel != null) libraryPanel.update();
           if (tab == 3 && logView != null && System.currentTimeMillis() - lastMonitor > 1500) {
             lastMonitor = System.currentTimeMillis();
@@ -1342,6 +1390,10 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
               render();
             }));
     if (!settingsPage.equals("reliability")) body.addView(title(settingsTitle()));
+    if (settingsPage.equals("speakr")) {
+      uploads().settings();
+      return;
+    }
     if (settingsPage.equals("reliability")) reliabilitySettings();
     if (settingsPage.equals("appearance")) {
       LinearLayout appearance = card();
@@ -2084,9 +2136,9 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
       about.addView(text("AudioScope " + BuildConfig.VERSION_NAME, 17, INK));
       about.addView(
           text(
-              "Local audio capture and processing. No account, analytics, uploads, or cloud"
-                  + " processing. GPLv3-or-later with upstream Section 7 terms; see the source"
-                  + " repository for attribution and license.",
+              "Offline recording by default. Optional Speakr transfers are controlled in Settings."
+                  + " GPLv3-or-later with upstream Section 7 terms; see the source repository for"
+                  + " attribution and license.",
               14,
               MUTED));
       about.addView(
@@ -2132,6 +2184,12 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
     settingLink(
         "bluetooth", "Bluetooth & microphones", "Phone mic previews and optional headset capture");
     section("APP & CONNECTIONS");
+    settingLink(
+        "speakr",
+        "Speakr uploads",
+        SpeakrAccount.enabled()
+            ? "Server, folders, call mixes and transfer rules"
+            : "Off · optional backup and transcription on your server");
     settingLink("appearance", "Appearance", "Dark theme, accent color, text size and motion");
     settingLink(
         "notifications",
@@ -2158,6 +2216,8 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
 
   private String settingsTitle() {
     switch (settingsPage) {
+      case "speakr":
+        return "Speakr uploads";
       case "recording":
         return "Audio quality & formats";
       case "storage":

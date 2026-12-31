@@ -7,6 +7,7 @@ public final class RestartReminderReceiver extends BroadcastReceiver {
   public void onReceive(Context context, Intent intent) {
     if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())
         && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
+    if (SpeakrAccount.ready()) SpeakrJobs.schedule();
     HelperConnectionService.start(context);
     if (DebuggingSettings.embedded() && ScopeApp.prefs().getBoolean("enforceWireless", false))
       try {

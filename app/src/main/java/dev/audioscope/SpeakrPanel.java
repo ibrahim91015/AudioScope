@@ -1,0 +1,848 @@
+package dev.audioscope;
+
+import static dev.audioscope.SpeakrAccount.*;
+import static dev.audioscope.SpeakrQueue.*;
+import static dev.audioscope.Ui.*;
+
+import android.app.*;
+import android.content.*;
+import android.database.Cursor;
+import android.graphics.Typeface;
+import android.net.*;
+import android.provider.DocumentsContract;
+import android.text.InputType;
+import android.view.*;
+import android.widget.*;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import java.io.*;
+import java.util.*;
+import org.json.*;
+
+final class SpeakrPanel {
+  static final int IMPORT = 901, TREE = 902;
+  final MainActivity a;
+  final LinearLayout body;
+  final Runnable render, setup, open;
+  final int accent;
+  LinearLayout items;
+  TextView status, totals, summary;
+  ProgressBar bar;
+  int seen = -1, page;
+  String filter;
+  long next;
+  boolean pending;
+
+  SpeakrPanel(MainActivity a, LinearLayout b, Runnable render, Runnable setup, Runnable open) {
+    this.a = a;
+    body = b;
+    this.render = render;
+    this.setup = setup;
+    this.open = open;
+    accent = ThemePalette.accent(a);
+  }
+
+  void toast(String text) {
+    Toast.makeText(a, text, Toast.LENGTH_LONG).show();
+  }
+
+  TextView text(String s, int size, int color) {
+    return Ui.text(a, s, size, color);
+  }
+
+  LinearLayout group(String name) {
+    LinearLayout box = card(a);
+    TextView t = text(name, 16, INK);
+    t.setTypeface(null, Typeface.BOLD);
+    box.addView(t);
+    body.addView(box);
+    return box;
+  }
+
+  void info(LinearLayout g, String detail) {
+    g.addView(text(detail, 13, MUTED));
+  }
+
+  void button(LinearLayout g, String label, Runnable action) {
+    g.addView(Ui.button(a, label, false, action));
+  }
+
+  void confirm(String title, String detail, String positive, Runnable action) {
+    new AlertDialog.Builder(a)
+        .setTitle(title)
+        .setMessage(detail)
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(positive, (d, w) -> action.run())
+        .show();
+  }
+
+  void toggle(LinearLayout g, String key, boolean def, String label, String help) {
+    MaterialSwitch sw = new MaterialSwitch(a);
+    sw.setChecked(prefs().getBoolean(key, def));
+    sw.setText(label);
+    sw.setTextSize(sp(15));
+    sw.setTextColor(INK);
+    sw.setMinHeight(dp(a, 50));
+    sw.setSwitchPadding(dp(a, 12));
+    g.addView(sw);
+    if (!help.isEmpty()) info(g, help);
+    sw.setOnCheckedChangeListener(
+        (v, on) -> {
+          Runnable apply =
+              () -> {
+                SpeakrJobs.reset();
+                SharedPreferences.Editor e = prefs().edit().putBoolean(key, on);
+                if (key.equals("newOnly"))
+                  e.putLong("folderSince", on ? System.currentTimeMillis() : 0L);
+                if (key.equals("enabled") && on && prefs().getBoolean("calls", false))
+                  e.putLong("since", System.currentTimeMillis());
+                if (key.equals("calls") && on) e.putLong("since", System.currentTimeMillis());
+                e.apply();
+                if (key.equals("enabled")) render.run();
+                SpeakrJobs.schedule();
+              };
+          if (on && (key.equals("folders") || key.equals("calls"))) {
+            new AlertDialog.Builder(a)
+                .setTitle(label + "?")
+                .setMessage(
+                    help
+                        + " Turning this off stops future scans for this source. Files already"
+                        + " queued stay queued.")
+                .setPositiveButton("Enable", (d, w) -> apply.run())
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(
+                    d -> {
+                      if (!prefs().getBoolean(key, false)) {
+                        sw.setOnCheckedChangeListener(null);
+                        sw.setChecked(false);
+                        render.run();
+                      }
+                    })
+                .show();
+          } else apply.run();
+        });
+  }
+
+  EditText input(String hint, boolean secret) {
+    EditText t = new EditText(a);
+    t.setTextSize(sp(14));
+    t.setSingleLine();
+    t.setHint(hint);
+    t.setTextColor(INK);
+    t.setHintTextColor(MUTED);
+    t.setSaveEnabled(false);
+    t.setInputType(
+        InputType.TYPE_CLASS_TEXT
+            | (secret
+                ? InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+    t.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+    return t;
+  }
+
+  void dialog(String title, LinearLayout fields, Runnable action) {
+    ScrollView scroll = new ScrollView(a);
+    scroll.addView(fields);
+    scroll.setPadding(dp(a, 20), 0, dp(a, 20), 0);
+    AlertDialog d =
+        new AlertDialog.Builder(a)
+            .setTitle(title)
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue", (dialog, w) -> action.run())
+            .create();
+    d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    d.show();
+  }
+
+  void manual() {
+    LinearLayout fields = column(a);
+    EditText url = input("https://your-server", false),
+        key = input("Speakr API token", true),
+        id = input("Pangolin token ID", true),
+        access = input("Pangolin access token", true);
+    info(fields, "Use the base HTTPS address. The Speakr token needs read and upload access.");
+    fields.addView(url);
+    fields.addView(key);
+    info(fields, "Both Pangolin fields are optional for direct connections.");
+    fields.addView(id);
+    fields.addView(access);
+    dialog(
+        "Connect Speakr",
+        fields,
+        () -> {
+          try {
+            review(
+                new SpeakrAccount(
+                    new JSONObject()
+                        .put("url", url.getText().toString())
+                        .put("apiKey", key.getText().toString())
+                        .put("tokenId", id.getText().toString())
+                        .put("accessToken", access.getText().toString())));
+          } catch (Exception e) {
+            toast("Check the HTTPS address, API token and both Pangolin fields.");
+          }
+        });
+  }
+
+  void review(SpeakrAccount cfg) {
+    confirm(
+        "Verify server?",
+        cfg.url
+            + "\n\n"
+            + "Send the credentials to this address to check access. No audio is sent. Changing"
+            + " accounts clears the queue, folder selections and automatic upload settings.",
+        "Verify",
+        () -> connect(cfg));
+  }
+
+  void connect(SpeakrAccount newAccount) {
+    if (pending) return;
+    pending = true;
+    toast("Checking Speakr access…");
+    String before = prefs().getString("sealed", "");
+    ScopeApp.IO.execute(
+        () -> {
+          try {
+            SpeakrAccount cfg = newAccount == null ? load() : newAccount;
+            Network n = a.getSystemService(ConnectivityManager.class).getActiveNetwork();
+            String account = new SpeakrApi(cfg, n).verify();
+            String sealed = cfg.seal();
+            a.runOnUiThread(
+                () -> {
+                  pending = false;
+                  if (a.isDestroyed()
+                      || !enabled()
+                      || !before.equals(prefs().getString("sealed", ""))) return;
+                  boolean different = !account.equals(prefs().getString("account", ""));
+                  if (newAccount == null && different) {
+                    toast("Server account changed. Connect again.");
+                    return;
+                  }
+                  SpeakrJobs.reset();
+                  if (different) {
+                    synchronized (db()) {
+                      releaseFolders();
+                      db().change("DELETE FROM files");
+                      prefs().edit().clear().putBoolean("enabled", true).commit();
+                    }
+                  }
+                  prefs()
+                      .edit()
+                      .putString("account", account)
+                      .putString("sealed", sealed)
+                      .putBoolean("gateway", !cfg.access.isEmpty())
+                      .putLong("verified", System.currentTimeMillis())
+                      .apply();
+                  toast("Connected to Speakr");
+                  render.run();
+                  SpeakrJobs.schedule();
+                });
+          } catch (Exception e) {
+            a.runOnUiThread(
+                () -> {
+                  pending = false;
+                  toast(
+                      e instanceof SpeakrApi.Problem
+                          ? e.getMessage()
+                          : "Could not connect. Check HTTPS, credentials and network access.");
+                });
+          }
+        });
+  }
+
+  void picked(int request, Uri uri) {
+    if (!enabled()) return;
+    if (request == IMPORT) {
+      LinearLayout fields = column(a);
+      EditText pin = input("16-character setup code", true);
+      fields.addView(pin);
+      dialog(
+          "Unlock setup file",
+          fields,
+          () -> {
+            String code = pin.getText().toString();
+            ScopeApp.IO.execute(
+                () -> {
+                  try (InputStream in = a.getContentResolver().openInputStream(uri)) {
+                    SpeakrAccount cfg = imported(in.readNBytes(8193), code);
+                    a.runOnUiThread(
+                        () -> {
+                          if (!a.isDestroyed() && enabled()) review(cfg);
+                        });
+                  } catch (Exception e) {
+                    a.runOnUiThread(() -> toast("Check your setup code and file."));
+                  }
+                });
+          });
+    } else if (request == TREE) {
+      Runnable add =
+          () -> {
+            try {
+              Set<String> roots = SpeakrScan.roots();
+              a.getContentResolver()
+                  .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              String name = DocumentsContract.getTreeDocumentId(uri);
+              roots.add(uri.toString());
+              prefs().edit().putStringSet("roots", roots).putString(uri.toString(), name).apply();
+              render.run();
+              SpeakrJobs.schedule();
+            } catch (Exception ex) {
+              toast("Choose a folder with persistent read access.");
+            }
+          };
+      if (prefs().getBoolean("folders", false))
+        confirm(
+            "Include this folder?",
+            "Automatic folder uploads are on. Matching files here will be sent to Speakr.",
+            "Include",
+            add);
+      else add.run();
+    }
+  }
+
+  private void releaseFolders() {
+    for (String root : SpeakrScan.roots()) release(root);
+  }
+
+  private void release(String root) {
+    // A writable grant can also belong to the separate save-folder feature.
+    ContentResolver resolver = a.getContentResolver();
+    for (UriPermission p : resolver.getPersistedUriPermissions()) {
+      if (!p.isWritePermission() && p.getUri().toString().equals(root)) {
+        try {
+          resolver.releasePersistableUriPermission(
+              p.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+        }
+      }
+    }
+  }
+
+  void settings() {
+    LinearLayout first = group("Speakr");
+    toggle(
+        first,
+        "enabled",
+        false,
+        "Show Speakr tab",
+        "Optional uploads to your own server. Turning this off pauses all Speakr jobs and keeps"
+            + " your local queue. Recording still works offline.");
+    if (!enabled()) return;
+    if (ready()) {
+      info(
+          first,
+          prefs().getString("account", "")
+              + "\n"
+              + (prefs().getBoolean("gateway", false) ? "Pangolin + Speakr" : "Direct HTTPS")
+              + " · verified "
+              + TimeDisplay.date(prefs().getLong("verified", 0)));
+      first.addView(Ui.button(a, "Open uploads", true, open));
+      button(first, "Test connection", () -> connect(null));
+    }
+    button(
+        first,
+        "Import encrypted setup",
+        () ->
+            a.startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE),
+                IMPORT));
+    button(first, ready() ? "Replace credentials" : "Enter server & tokens", this::manual);
+    if (!ready()) return;
+    LinearLayout sources = group("Call mixes");
+    toggle(
+        sources,
+        "calls",
+        false,
+        "Upload new automatic calls",
+        "Send one finished carrier or mono mix per new automatic call. Separate source tracks stay"
+            + " local unless you select their export folder.");
+    toggle(
+        sources,
+        "encoded",
+        false,
+        "Prefer encoded mix",
+        "Use M4A or WebM when available. Otherwise send the original WAV.");
+    info(
+        sources,
+        "Open a recording in Sessions to send just its mix, or scan saved mixes from Speakr.");
+    LinearLayout dirs = group("Phone folders");
+    for (String root : SpeakrScan.roots()) {
+      dirs.addView(text(SpeakrScan.label(root), 14, accent));
+      toggle(
+          dirs,
+          "manual:" + root,
+          false,
+          "Manual scans only",
+          "Exclude this location from scheduled scans. Avoid overlapping parent folders.");
+      button(
+          dirs,
+          "Scan just this folder",
+          () -> {
+            SpeakrScan.folder(root);
+            open.run();
+          });
+      button(
+          dirs,
+          "Remove folder",
+          () ->
+              confirm(
+                  "Stop scanning this folder?",
+                  "Remove its queue entries and local upload history. Original files and server"
+                      + " copies stay in place.",
+                  "Remove",
+                  () -> {
+                    SpeakrJobs.reset();
+                    synchronized (db()) {
+                      Set<String> roots = SpeakrScan.roots();
+                      roots.remove(root);
+                      prefs()
+                          .edit()
+                          .putStringSet("roots", roots)
+                          .remove(root)
+                          .remove("manual:" + root)
+                          .apply();
+                      db().change("DELETE FROM files WHERE source=?", root);
+                      release(root);
+                    }
+                    render.run();
+                    SpeakrJobs.schedule();
+                  }));
+    }
+    button(
+        dirs,
+        "Add folder",
+        () ->
+            a.startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),
+                TREE));
+    toggle(
+        dirs,
+        "recursive",
+        true,
+        "Include subfolders",
+        "Android limits which folders you can select. Add each storage location separately.");
+    button(
+        dirs,
+        "File types · "
+            + String.join(", ", new TreeSet<>(prefs().getStringSet("types", SpeakrScan.DEFAULTS))),
+        this::extensions);
+    toggle(
+        dirs,
+        "newOnly",
+        false,
+        "Only new or modified files",
+        "For automatic folder scans, ignore files last changed before you enabled this switch.");
+    toggle(
+        dirs,
+        "folders",
+        false,
+        "Automatically upload folders",
+        "Send matching files in selected folders under the rules above. This can include files"
+            + " already on your phone. Manual scans go to Review. Video files include the entire"
+            + " video.");
+    choice(
+        dirs, "Scan interval", "interval", 60, new int[] {15, 30, 60, 180, 360, 720, 1440}, " min");
+    LinearLayout limits = group("Transfer rules");
+    toggle(
+        limits,
+        "wifi",
+        true,
+        "Wi-Fi only",
+        "Applies to queued audio transfers. Testing the connection uses your current network.");
+    toggle(
+        limits,
+        "charging",
+        false,
+        "Only while charging",
+        "Wait for charging before automatic scans and uploads.");
+    choice(
+        limits,
+        "Maximum file size",
+        "limit",
+        0,
+        new int[] {0, 25, 100, 250, 500, 1024, 2048},
+        " MiB");
+    info(
+        limits,
+        "Size and type filters apply to new scans. Pause uploads and skip queued files to exclude"
+            + " them.");
+    toggle(
+        limits,
+        "remote",
+        true,
+        "Check Speakr before upload",
+        "Compare content hashes on this device and check Speakr references from other AudioScope"
+            + " installs. Local matching stays on.");
+    toggle(
+        limits,
+        "zoom",
+        true,
+        "Recognize previous Zoom WAV imports",
+        "With server checks on, also look for zoom-recorder references from your earlier import.");
+    LinearLayout meta = group("What Speakr receives");
+    info(
+        meta,
+        "Original audio, recording date and a fingerprint for duplicate detection. Speakr may"
+            + " transcribe or share according to its server rules.");
+    toggle(
+        meta,
+        "titles",
+        false,
+        "Use local titles",
+        "May include caller names, phone numbers or filenames. Otherwise use a date and a neutral"
+            + " filename.");
+    edit(
+        meta,
+        "destination",
+        "Speakr folder",
+        "Exact existing name or blank for the server default. Shared folders can expose recordings"
+            + " to other people.");
+    edit(
+        meta,
+        "language",
+        "Transcription language",
+        "Use a language code such as en or leave blank for automatic detection.");
+    button(
+        meta,
+        "Disconnect & clear Speakr data",
+        () ->
+            confirm(
+                "Disconnect Speakr?",
+                "Forget credentials, selections and local upload history. Server copies and phone"
+                    + " recordings remain.",
+                "Disconnect",
+                () -> {
+                  SpeakrJobs.reset();
+                  synchronized (db()) {
+                    releaseFolders();
+                    db().change("DELETE FROM files");
+                    SpeakrAccount.forget();
+                  }
+                  render.run();
+                }));
+  }
+
+  void edit(LinearLayout g, String key, String label, String help) {
+    String value = prefs().getString(key, "");
+    button(
+        g,
+        label + " · " + (value.isEmpty() ? "Default" : value),
+        () -> {
+          LinearLayout fields = column(a);
+          info(fields, help);
+          EditText v = input(label, false);
+          v.setText(value);
+          fields.addView(v);
+          dialog(
+              label,
+              fields,
+              () -> {
+                prefs().edit().putString(key, v.getText().toString().trim()).apply();
+                render.run();
+              });
+        });
+  }
+
+  void choice(LinearLayout g, String title, String key, int def, int[] values, String unit) {
+    String[] names = new String[values.length];
+    int selected = 0;
+    for (int i = 0; i < values.length; i++) {
+      names[i] = values[i] == 0 ? "Unlimited" : values[i] + unit;
+      if (prefs().getInt(key, def) == values[i]) selected = i;
+    }
+    int index = selected;
+    button(
+        g,
+        title + " · " + names[index],
+        () ->
+            new AlertDialog.Builder(a)
+                .setTitle(title)
+                .setSingleChoiceItems(
+                    names,
+                    index,
+                    (d, w) -> {
+                      d.dismiss();
+                      SpeakrJobs.reset();
+                      prefs().edit().putInt(key, values[w]).apply();
+                      SpeakrJobs.schedule();
+                      render.run();
+                    })
+                .show());
+  }
+
+  void extensions() {
+    Set<String> chosen = new TreeSet<>(prefs().getStringSet("types", SpeakrScan.DEFAULTS));
+    String[] names = SpeakrScan.TYPES;
+    boolean[] flags = new boolean[names.length];
+    for (int i = 0; i < names.length; i++) flags[i] = chosen.contains(names[i]);
+    new AlertDialog.Builder(a)
+        .setTitle("Folder file types")
+        .setMultiChoiceItems(
+            names,
+            flags,
+            (d, i, on) -> {
+              if (on) chosen.add(names[i]);
+              else chosen.remove(names[i]);
+            })
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(
+            "Save",
+            (d, w) -> {
+              SpeakrJobs.reset();
+              prefs().edit().putStringSet("types", chosen).apply();
+              render.run();
+              SpeakrJobs.schedule();
+            })
+        .show();
+  }
+
+  void dashboard() {
+    LinearLayout header = row(a);
+    TextView h = text("Speakr", 22, INK);
+    h.setTypeface(null, Typeface.BOLD);
+    header.addView(h, new LinearLayout.LayoutParams(0, -2, 1));
+    header.addView(Ui.button(a, "Settings", false, setup));
+    body.addView(header);
+    if (!ready()) {
+      LinearLayout box = group("Connect your server");
+      info(
+          box,
+          "Add Speakr and optional Pangolin credentials. Choose which calls and folders to send"
+              + " after connecting.");
+      button(box, "Set up Speakr", setup);
+      return;
+    }
+    LinearLayout hero = group(prefs().getString("account", "Speakr"));
+    status = text("", 16, accent);
+    hero.addView(status);
+    bar = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
+    hero.addView(bar, new LinearLayout.LayoutParams(-1, dp(a, 8)));
+    totals = text("", 14, INK);
+    hero.addView(totals);
+    info(
+        hero,
+        (prefs().getBoolean("wifi", true) ? "Wi-Fi only" : "Any network")
+            + (prefs().getBoolean("charging", false) ? " · Charging only" : "")
+            + (prefs().getBoolean("calls", false) ? " · Auto calls" : "")
+            + (prefs().getBoolean("folders", false) ? " · Auto folders" : ""));
+    boolean pause = prefs().getBoolean("paused", false);
+    button(
+        hero,
+        pause ? "Resume uploads" : "Pause uploads",
+        () -> {
+          SpeakrJobs.reset();
+          prefs().edit().putBoolean("paused", !pause).apply();
+          SpeakrJobs.schedule();
+          render.run();
+        });
+    LinearLayout scan = group("Find recordings");
+    info(
+        scan,
+        "Scan locally, then review files before sending. Automatic uploads follow your settings.");
+    button(scan, "Scan saved mixes", () -> SpeakrScan.manual(true));
+    button(
+        scan,
+        SpeakrScan.roots().isEmpty() ? "Choose folders in Settings" : "Scan selected folders",
+        () -> {
+          if (SpeakrScan.roots().isEmpty()) setup.run();
+          else SpeakrScan.manual(false);
+        });
+    if (SpeakrScan.automatic() && !pause)
+      button(
+          scan,
+          "Run automatic rules now",
+          () -> {
+            SpeakrJobs.now();
+            toast("Scan requested. Android will apply your charging rule.");
+          });
+    summary = text("", 13, MUTED);
+    scan.addView(summary);
+    info(
+        body,
+        "Tap a file to queue, skip, retry or manage duplicates. Uploaded means Speakr accepted the"
+            + " audio.");
+    LinearLayout line = row(a);
+    line.addView(text("Upload queue", 17, INK), new LinearLayout.LayoutParams(0, -2, 1));
+    String[] states = {"All", "Review", "Queued", "Uploaded", "Duplicate", "Failed", "Skipped"};
+    Spinner spinner = Ui.spinner(a, states, 0);
+    spinner.setOnItemSelectedListener(
+        new AdapterView.OnItemSelectedListener() {
+          public void onNothingSelected(AdapterView<?> p) {}
+
+          public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            filter = pos == 0 ? null : states[pos];
+            page = 0;
+            seen = -1;
+          }
+        });
+    line.addView(spinner);
+    body.addView(line);
+    items = column(a);
+    body.addView(items);
+    update();
+    SpeakrJobs.schedule();
+  }
+
+  void update() {
+    if (items == null || android.os.SystemClock.elapsedRealtime() < next) return;
+    next = android.os.SystemClock.elapsedRealtime() + 700;
+    String wait =
+        SpeakrJobs.waiting(a.getSystemService(ConnectivityManager.class).getActiveNetwork());
+    String current = SpeakrJobs.progress;
+    if (!current.isEmpty()) wait = current;
+    if (wait.isEmpty()) wait = db().next() == null ? "Ready" : "Queued with Android";
+    status.setText(wait);
+    bar.setVisibility(current.isEmpty() ? View.GONE : View.VISIBLE);
+    bar.setProgress(SpeakrJobs.percent);
+    long time = prefs().getLong("scanTime", 0);
+    summary.setText(
+        SpeakrScan.running.get()
+            ? SpeakrScan.progress
+            : time == 0 ? "" : TimeDisplay.date(time) + "\n" + prefs().getString("summary", ""));
+    int rev = revision.get();
+    if (seen == rev) return;
+    seen = rev;
+    items.removeAllViews();
+    Map<String, Integer> count = new HashMap<>();
+    try (Cursor c =
+        db().getReadableDatabase()
+            .rawQuery("SELECT state,count(*) FROM files GROUP BY state", null)) {
+      while (c.moveToNext()) count.put(c.getString(0), c.getInt(1));
+    }
+    int review = count.getOrDefault("Review", 0), failed = count.getOrDefault("Failed", 0);
+    totals.setText(
+        review
+            + " to review · "
+            + count.getOrDefault("Queued", 0)
+            + " queued · "
+            + failed
+            + " failed\n"
+            + count.getOrDefault("Uploaded", 0)
+            + " uploaded · "
+            + count.getOrDefault("Duplicate", 0)
+            + " duplicates");
+    if (review > 0 && (filter == null || filter.equals("Review")))
+      items.addView(
+          Ui.button(a, "Queue all " + review + " for upload", true, () -> batch("Review", review)));
+    if (failed > 0 && (filter == null || filter.equals("Failed")))
+      button(items, "Retry failed (" + failed + ")", () -> batch("Failed", failed));
+    List<Item> rows = db().list(filter, 21, page * 20);
+    if (rows.isEmpty() && page == 0)
+      info(items, "No matching files. Scans and uploads appear here.");
+    if (page > 0)
+      button(
+          items,
+          "Previous page",
+          () -> {
+            page--;
+            seen = -1;
+          });
+    for (int i = 0; i < Math.min(20, rows.size()); i++) {
+      Item item = rows.get(i);
+      LinearLayout box = groupInQueue();
+      box.addView(text(item.title, 15, INK));
+      info(
+          box,
+          (item.mix() ? "Call / recording mix" : SpeakrScan.label(item.source))
+              + " · "
+              + android.text.format.Formatter.formatFileSize(a, item.size)
+              + "\n"
+              + TimeDisplay.date(item.date));
+      box.addView(
+          text(
+              (item.id == SpeakrJobs.activeId ? "In progress" : item.state)
+                  + (item.remote > 0 ? " · Speakr #" + item.remote : ""),
+              14,
+              item.state.equals("Failed") ? RED : accent));
+      if (!item.message.isBlank()) info(box, item.message);
+      box.setFocusable(true);
+      box.setOnClickListener(v -> actions(item));
+    }
+    if (rows.size() > 20)
+      button(
+          items,
+          "Next page",
+          () -> {
+            page++;
+            seen = -1;
+          });
+  }
+
+  LinearLayout groupInQueue() {
+    LinearLayout g = card(a);
+    items.addView(g);
+    return g;
+  }
+
+  void batch(String state, int count) {
+    if (SpeakrScan.running.get()) {
+      toast("Wait for the scan to finish before selecting all.");
+      return;
+    }
+    long lastId = db().value("SELECT COALESCE(MAX(id),0) FROM files");
+    confirm(
+        "Send " + count + " files?",
+        "Includes all pages in "
+            + state
+            + ". Uploads go to "
+            + prefs().getString("account", "Speakr")
+            + " under your transfer rules.",
+        "Queue",
+        () -> {
+          db().change(
+                  "UPDATE files SET state='Queued',tries=0,message='' WHERE state=? AND id<=?",
+                  state,
+                  lastId);
+          SpeakrJobs.schedule();
+        });
+  }
+
+  void actions(Item item) {
+    Map<String, Runnable> options = new LinkedHashMap<>();
+    if (item.state.equals("Uploaded") || item.state.equals("Duplicate")) {
+      options.put(
+          "Upload another copy…",
+          () ->
+              confirm(
+                  "Allow a duplicate?",
+                  "This bypasses matching for this file and may run transcription again.",
+                  "Send again",
+                  () -> db().queue(item, true)));
+    } else {
+      if (!item.state.equals("Queued"))
+        options.put("Queue for upload", () -> db().queue(item, false));
+      if (!item.state.equals("Skipped"))
+        options.put(
+            "Skip this file",
+            () -> {
+              db().change(
+                      "UPDATE files SET state='Skipped',message='',nonce='' WHERE id=?", item.id);
+              SpeakrJobs.cancelMissing();
+            });
+    }
+    options.put(
+        "Forget entry…",
+        () ->
+            confirm(
+                "Forget upload history?",
+                "This removes the queue entry. Automatic scans may find it again. The original and"
+                    + " server copy stay in place.",
+                "Forget",
+                () -> {
+                  db().change("DELETE FROM files WHERE id=?", item.id);
+                  SpeakrJobs.cancelMissing();
+                }));
+    new AlertDialog.Builder(a)
+        .setTitle(item.title)
+        .setItems(
+            options.keySet().toArray(new String[0]),
+            (d, i) -> new ArrayList<>(options.values()).get(i).run())
+        .setNegativeButton("Close", null)
+        .show();
+  }
+}

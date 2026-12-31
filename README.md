@@ -1,6 +1,8 @@
 # AudioScope
 
-An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.5.3**.
+An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.6.0**.
+
+**Optional Speakr uploads** are off by default. Open Settings → Speakr uploads to connect a server, review saved mixes, select folders and file types, configure background transfers and manage duplicates. See the [Speakr guide](docs/SPEAKR.md).
 
 **Delete a recording** from Sessions by opening its detail page and tapping **Delete recording**. Confirm to remove the tracks, mixes, verified exported copies, metadata and related app history. See [deletion scope and recovery options](docs/RELEASE-0.5.3.md).
 
@@ -12,7 +14,7 @@ Standard text (100%) is the default. Settings also offers Small (85%) and Large 
 
 ## Settings and advanced setup
 
-Settings opens eleven separate pages for audio quality, storage, names, automatic calls, Bluetooth, appearance, notifications, helper connection, background/offline use, advanced capture and About. Descriptions use the full width below each switch title so explanations can wrap without competing with the control.
+Settings opens separate pages for audio quality, storage, names, automatic calls, Bluetooth, appearance, notifications, helper connection, background/offline use, advanced capture and About. Descriptions use the full width below each switch title so explanations can wrap without competing with the control.
 
 Background & offline recording adds actual USB/Wireless debugging readback, default USB functions, an opt-in Restart capture helper without Wi-Fi endpoint, a stoppable wireless-debugging guard, battery links and reboot/update reminders. Recording stays local without internet; restart transport is a separate feature. TCP setup is not restricted to loopback by Android, and must be re-enabled after reboot. Protected microphone handoff and automatic post-boot recovery are not claimed.
 

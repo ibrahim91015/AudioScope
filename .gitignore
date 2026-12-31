@@ -10,3 +10,6 @@ local.properties
 captures/
 signing/
 signing.properties
+*.ascope
+*.pin
+Show-AudioScope-Code.cmd

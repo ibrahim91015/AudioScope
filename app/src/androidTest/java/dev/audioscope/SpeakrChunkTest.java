@@ -15,7 +15,7 @@ import org.json.*;
 /** Uses an isolated emulator, generated PCM, and an in-memory Speakr endpoint. */
 @SuppressWarnings("deprecation")
 public class SpeakrChunkTest extends InstrumentationTestCase {
-  private int count, created, polls, patches;
+  private int count, created, polls, patches, currentFolder;
   private boolean auditing, deleted, hasFolder;
   private String notes = "My own notes";
   private long length, received;
@@ -97,6 +97,7 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
             rows.put(
                 new JSONObject()
                     .put("id", 94)
+                    .put("folder_id", currentFolder)
                     .put("title", "New name")
                     .put("folder", new JSONObject().put("name", "Moved"))
                     .put("external_refs", new JSONArray().put(SpeakrMetadata.reference(expected))));
@@ -113,7 +114,8 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
             JSONObject update = new JSONObject(body.toString("UTF-8"));
             assertFalse(update.has("title"));
             assertFalse(update.has("participants"));
-            assertFalse(update.has("folder_id"));
+            currentFolder = update.getInt("folder_id");
+            assertEquals(91, currentFolder);
             assertFalse(update.has("meeting_date"));
             notes = update.getString("notes");
             patches++;
@@ -122,6 +124,7 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
             answer =
                 new JSONObject()
                     .put("id", 94)
+                    .put("folder_id", currentFolder)
                     .put("title", "New name")
                     .put("meeting_date", "2020-01-01")
                     .put("participants", "Edited")

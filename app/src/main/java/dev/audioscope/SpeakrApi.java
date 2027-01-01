@@ -307,7 +307,7 @@ final class SpeakrApi {
     long id;
     synchronized (folderLock) {
       id = folder(name, auto);
-      if (id <= 0 && auto) {
+      if (id <= 0) {
         try {
           JSONObject created = json("folders", "POST", new JSONObject().put("name", name));
           if (!personal(created) || !name.equals(created.optString("name")))
@@ -440,7 +440,11 @@ final class SpeakrApi {
               .put("hash", hash)
               .put("nonce", item.force)
               .put("session", session)
-              .put("step", SpeakrSlices.size(created.getLong("max_chunk_bytes")));
+              .put(
+                  "step",
+                  SpeakrSlices.size(
+                      created.getLong("max_chunk_bytes"),
+                      SpeakrAccount.prefs().getInt("chunkMiB", 16)));
       queue.checkpoint(item, saved.toString());
       state =
           created

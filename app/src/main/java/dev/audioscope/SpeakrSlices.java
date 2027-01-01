@@ -6,15 +6,19 @@ import java.security.MessageDigest;
 /** A Speakr slice is a separate POST, never HTTP chunked transfer encoding. */
 final class SpeakrSlices {
   static final long LIMIT = 99_000_000L;
-  static final int MAX = 16 * 1024 * 1024;
+  static final int MAX = 64 * 1024 * 1024;
 
   static boolean needed(long size) {
     return size > LIMIT;
   }
 
   static int size(long serverMax) throws SpeakrApi.Problem {
+    return size(serverMax, 16);
+  }
+
+  static int size(long serverMax, int requestedMiB) throws SpeakrApi.Problem {
     if (serverMax <= 0) throw new SpeakrApi.Problem("Invalid Speakr chunk limit.", false);
-    return (int) Math.min(MAX, serverMax);
+    return (int) Math.min(Math.max(1, Math.min(64, requestedMiB)) * 1048576L, serverMax);
   }
 
   static final class InvalidData extends SpeakrApi.Problem {

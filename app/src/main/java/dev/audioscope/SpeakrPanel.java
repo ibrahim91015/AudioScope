@@ -554,10 +554,11 @@ final class SpeakrPanel {
         speed,
         "Two files at a time by default. Higher settings use more bandwidth and may increase server"
             + " load. Transfers started here can continue with a progress notification.");
+    button(speed, "Chunk size · " + prefs().getInt("chunkMiB", 16) + " MiB", this::chunkSize);
     info(
         speed,
-        "Files over 99 MB upload in parts up to 16 MiB each. Retry resumes from the last part"
-            + " Speakr confirms. You get one recording.");
+        "Files over 99 MB use the smaller of your setting and Speakr’s limit. Existing transfers"
+            + " keep their original chunk size.");
     button(
         speed,
         "Upload notification settings",
@@ -654,7 +655,7 @@ final class SpeakrPanel {
         meta,
         "destination",
         "Folder override",
-        "Leave blank for automatic folders. Enter one existing Speakr folder name to send all"
+        "Leave blank for automatic folders. Enter one Speakr folder name to send all"
             + " sources there. Shared folders can expose recordings to others.");
     edit(
         meta,
@@ -699,6 +700,35 @@ final class SpeakrPanel {
                 prefs().edit().putString(key, v.getText().toString().trim()).apply();
                 render.run();
               });
+        });
+  }
+
+  private void chunkSize() {
+    LinearLayout fields = column(a);
+    info(
+        fields,
+        "Enter 1 to 64 MiB. The default is 16. Larger chunks reduce requests but cost more to"
+            + " resend after an interruption.");
+    EditText value = input("Size in MiB", false);
+    value.setInputType(InputType.TYPE_CLASS_NUMBER);
+    value.setText(Integer.toString(prefs().getInt("chunkMiB", 16)));
+    value.selectAll();
+    fields.addView(value);
+    dialog(
+        "Chunk size",
+        fields,
+        () -> {
+          int size = 0;
+          try {
+            size = Integer.parseInt(value.getText().toString().trim());
+          } catch (NumberFormatException ignored) {
+          }
+          if (size < 1 || size > 64) {
+            toast("Enter a whole number from 1 to 64.");
+            return;
+          }
+          prefs().edit().putInt("chunkMiB", size).apply();
+          render.run();
         });
   }
 
@@ -973,11 +1003,18 @@ final class SpeakrPanel {
       return;
     }
     confirm(
-        repair ? "Fill missing metadata?" : "Check every listed file?",
+        repair ? "Fill metadata and organize?" : "Check every listed file?",
         repair
-            ? "Update hash-matched upload history on Speakr using your current privacy settings."
-                + " AudioScope appends missing recording details to notes and fills blank titles,"
-                + " dates and participants. Existing values stay in place. Audio is not sent."
+            ? "Fill blank fields and append missing notes using your privacy settings. "
+                + (!prefs().getString("destination", "").trim().isEmpty()
+                    ? "Move matching recordings to the override folder “"
+                        + prefs().getString("destination", "").trim()
+                        + "”. A shared destination may give others access. "
+                    : prefs().getBoolean("autoFolders", true)
+                        ? "Move matching mixes to AudioScope and scanned recordings to their source"
+                              + " folders. This can replace manual placement. "
+                        : "Automatic folders are off. Existing folders stay as they are. ")
+                + "Missing folders are created. No audio is uploaded or transcription requested."
             : "Read local files and compare SHA-256 references on Speakr. Missing uploads return to"
                 + " Review. This does not send audio, move recordings or edit Speakr.",
         repair ? "Fill metadata" : "Check hashes",

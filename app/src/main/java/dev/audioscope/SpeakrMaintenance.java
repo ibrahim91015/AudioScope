@@ -21,6 +21,9 @@ final class SpeakrMaintenance implements Runnable {
   private volatile SpeakrApi api;
   private final Network network;
   private long lastCheck;
+  private final Map<String, Long> destinations = new HashMap<>();
+  private final Map<Long, Long> owners = new HashMap<>();
+  private int moved;
   private int checked, matched, missing, unavailable, changed, errors, unmatched, examined;
   private final Map<String, List<Long>> refs = new HashMap<>();
   private final Set<Long> visited = new HashSet<>();
@@ -58,6 +61,8 @@ final class SpeakrMaintenance implements Runnable {
     return repair
         ? changed
             + " updated · "
+            + moved
+            + " moved · "
             + (examined - changed)
             + " already filled or unchanged · "
             + unmatched
@@ -139,6 +144,17 @@ final class SpeakrMaintenance implements Runnable {
     long total =
         db().value("SELECT count(*) FROM files WHERE id<=?" + selection, Long.toString(last));
     if (total == 0) return;
+    if (repair) {
+      // When identical bytes occur in several roots, prefer the original upload receipt.
+      try (Cursor c =
+          db().getReadableDatabase()
+              .rawQuery(
+                  "SELECT remote,id FROM files WHERE remote>0 AND state IN ('Uploaded','Duplicate')"
+                      + " ORDER BY state='Uploaded' DESC,id",
+                  null)) {
+        while (c.moveToNext()) owners.putIfAbsent(c.getLong(0), c.getLong(1));
+      }
+    }
     for (int page = 1; ; page++) {
       guard();
       progress = "Reading Speakr library · page " + page;
@@ -176,7 +192,7 @@ final class SpeakrMaintenance implements Runnable {
         guard();
         cursor = item.id;
         progress =
-            (repair ? "Checking metadata" : "Comparing hashes")
+            (repair ? "Organizing recordings" : "Comparing hashes")
                 + " · "
                 + (checked + 1)
                 + " of "
@@ -219,6 +235,7 @@ final class SpeakrMaintenance implements Runnable {
     boolean history =
         item.remote > 0 && (item.state.equals("Uploaded") || item.state.equals("Duplicate"));
     String hash;
+    boolean readable = true;
     try (InputStream in = item.open()) {
       long[] bytes = {0};
       hash =
@@ -234,7 +251,8 @@ final class SpeakrMaintenance implements Runnable {
       throw stopped;
     } catch (Exception inaccessible) {
       unavailable++;
-      if (repair || !history || item.hash.isEmpty()) return;
+      readable = false;
+      if (!history || item.hash.isEmpty()) return;
       hash = item.hash;
     }
     if (history && !item.hash.isEmpty() && !hash.equals(item.hash)) {
@@ -249,7 +267,7 @@ final class SpeakrMaintenance implements Runnable {
         return;
       }
       for (long id : ids) {
-        if (visited.contains(id)) continue;
+        if (visited.contains(id) || owners.getOrDefault(id, item.id) != item.id) continue;
         try {
           guard();
           JSONObject r = api.status("recordings/" + id + "?include=notes");
@@ -260,7 +278,24 @@ final class SpeakrMaintenance implements Runnable {
             unmatched++;
             continue;
           }
-          JSONObject patch = missingFields(r, new SpeakrMetadata(item).fields(hash), hash);
+          JSONObject patch =
+              readable
+                  ? missingFields(r, new SpeakrMetadata(item).fields(hash), hash)
+                  : new JSONObject();
+          guard();
+          String source = item.mix() ? "mix" : item.source;
+          Long folder = destinations.get(source);
+          if (folder == null) {
+            Map<String, String> fields = new HashMap<>();
+            String override = prefs().getString("destination", "").trim();
+            if (!override.isEmpty()) fields.put("folder_name", override);
+            api.route(item, fields);
+            folder = Long.parseLong(fields.getOrDefault("folder_id", "0"));
+            destinations.put(source, folder);
+          }
+          boolean move = folder > 0 && r.optLong("folder_id") != folder;
+          if (move) patch.put("folder_id", folder);
+
           if (patch.length() > 0) {
             guard();
             if (db().value(
@@ -270,6 +305,13 @@ final class SpeakrMaintenance implements Runnable {
                 == 0) return;
             JSONObject response = api.json("recordings/" + id, "PATCH", patch);
             if (!response.optBoolean("success")) throw new IOException();
+            if (move) {
+              moved++;
+              db().change(
+                      "UPDATE files SET message='Folder updated on Speakr' WHERE remote=? AND state"
+                          + " IN ('Uploaded','Duplicate')",
+                      id);
+            }
             changed++;
           }
           visited.add(id);

@@ -61,7 +61,7 @@ final class SpeakrQueue extends SQLiteOpenHelper {
     final long id, size, modified, date, remote;
     final int tries;
     final boolean individual;
-    final String source, uri, title, state, message, force, checkpoint;
+    final String source, uri, title, state, message, force, checkpoint, hash;
 
     Item(Cursor c) {
       id = c.getLong(0);
@@ -73,6 +73,7 @@ final class SpeakrQueue extends SQLiteOpenHelper {
       date = c.getLong(6);
       state = c.getString(7);
       message = c.getString(8);
+      hash = c.getString(9);
       remote = c.getLong(10);
       tries = c.getInt(11);
       force = c.getString(12);

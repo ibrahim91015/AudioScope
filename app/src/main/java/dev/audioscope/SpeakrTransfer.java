@@ -10,10 +10,10 @@ import java.util.concurrent.*;
 import org.json.*;
 
 /** Each worker owns one connection and one row. Only identical hashes wait for one another. */
-final class SpeakrTransfer implements Runnable {
+final class SpeakrTransfer implements Runnable, SpeakrApi.Stage {
   static final ConcurrentHashMap<Long, SpeakrTransfer> active = new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String, CountDownLatch> hashes = new ConcurrentHashMap<>();
-  private static final ExecutorService pool = Executors.newFixedThreadPool(4);
+  private static final ExecutorService pool = Executors.newFixedThreadPool(8);
   private static final Object authLock = new Object();
   private static SpeakrAccount verified;
   private static long verifiedAt;
@@ -23,7 +23,46 @@ final class SpeakrTransfer implements Runnable {
   final int generation = SpeakrScan.generation;
   volatile SpeakrApi api;
   volatile String phase = "Preparing";
-  volatile int percent;
+  volatile int percent = -1;
+  volatile long finishingSince, bytesSent;
+  volatile boolean sending;
+  long started, initial;
+  volatile double speed;
+
+  public void server(long bytes, String message, long since, int progress) throws IOException {
+    check(bytes, message);
+    boolean first = finishingSince == 0;
+    finishingSince = since;
+    percent = progress;
+    if (first) SpeakrJobs.schedule();
+  }
+
+  String queueLabel() {
+    if (finishingSince == 0) return phase + (percent < 0 ? "" : " · " + percent + "%");
+    return "Finalizing on Speakr" + (percent < 0 ? "" : " · " + percent + "%");
+  }
+
+  String description() {
+    long since = finishingSince;
+    String pct = percent < 0 ? "" : " · " + percent + "%";
+    if (since != 0) {
+      long seconds = Math.max(0, (System.currentTimeMillis() - since) / 1000);
+      return phase + pct + " · " + (seconds >= 60 ? seconds / 60 + "m " : "") + seconds % 60 + "s";
+    }
+    if (!sending) return phase + pct;
+    return phase
+        + pct
+        + " · "
+        + android.text.format.Formatter.formatShortFileSize(ScopeApp.app, bytesSent)
+        + " / "
+        + android.text.format.Formatter.formatShortFileSize(ScopeApp.app, item.size)
+        + (speed > 0
+            ? " · "
+                + android.text.format.Formatter.formatShortFileSize(ScopeApp.app, (long) speed)
+                + "/s"
+            : "");
+  }
+
   volatile boolean stopped;
   volatile long activity = SystemClock.elapsedRealtime();
   private long checked;
@@ -60,7 +99,7 @@ final class SpeakrTransfer implements Runnable {
     return stopped || generation != SpeakrScan.generation || !SpeakrJobs.allowed();
   }
 
-  private void check(long bytes, String stage) throws IOException {
+  public void check(long bytes, String stage) throws IOException {
     if (obsolete()) throw new InterruptedIOException();
     long now = SystemClock.elapsedRealtime();
     activity = now;
@@ -70,7 +109,19 @@ final class SpeakrTransfer implements Runnable {
         throw new InterruptedIOException();
     }
     if (bytes > item.size) throw new SpeakrApi.Problem("File grew. Scan again.", false);
-    percent = (int) (bytes * 100 / item.size);
+    sending = stage.startsWith("Uploading") || stage.startsWith("Confirming chunk");
+    if (sending) {
+      if (started == 0 || bytes < initial) {
+        started = now;
+        initial = bytes;
+      }
+      if (now - started > 500) speed = (bytes - initial) * 1000.0 / (now - started);
+      bytesSent = bytes;
+    }
+    percent =
+        sending || stage.equals("Hashing") || stage.startsWith("Verifying saved")
+            ? (int) (bytes * 100 / item.size)
+            : -1;
     phase = stage;
   }
 
@@ -135,7 +186,8 @@ final class SpeakrTransfer implements Runnable {
       }
     }
     String hash;
-    if (!submitted.isEmpty()) hash = submitted;
+    String cached = SpeakrApi.savedHash(item, false);
+    if (!cached.isEmpty()) hash = cached;
     else
       try (InputStream in = item.open()) {
         long[] length = {0};
@@ -179,13 +231,13 @@ final class SpeakrTransfer implements Runnable {
         }
       }
       if (api == null) connect();
-      check(0, "Uploading");
-      JSONObject receipt = api.send(item, hash, metadata, this::check);
+      check(0, "Preparing transfer");
+      JSONObject receipt = api.send(item, hash, metadata, this);
       if (receipt == null) {
         db().change(
                 "UPDATE files SET notBefore=?,message='Speakr is assembling the file. Checking"
                     + " again shortly.' WHERE id=? AND state='Queued'",
-                System.currentTimeMillis() + 30000,
+                System.currentTimeMillis() + 12000,
                 item.id);
         return;
       }

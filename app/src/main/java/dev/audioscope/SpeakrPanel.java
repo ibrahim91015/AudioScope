@@ -26,7 +26,14 @@ final class SpeakrPanel {
   final int accent;
   LinearLayout items;
   TextView status, totals, summary;
-  ProgressBar bar;
+  TextView[] counts = new TextView[3];
+  Spinner stateFilter;
+  ProgressBar bar, maintenanceBar;
+  TextView maintenanceStatus;
+  LinearLayout transfers;
+  View stopWork;
+  final Map<Long, TextView> details = new LinkedHashMap<>();
+  final Map<Long, ProgressBar> meters = new HashMap<>();
   int seen = -1, page;
   String filter;
   long next;
@@ -549,8 +556,8 @@ final class SpeakrPanel {
             + " load. Transfers started here can continue with a progress notification.");
     info(
         speed,
-        "Files over 99 MB upload in parts up to 8 MiB each. Retry resumes from the last part Speakr"
-            + " confirms. You get one recording.");
+        "Files over 99 MB upload in parts up to 16 MiB each. Retry resumes from the last part"
+            + " Speakr confirms. You get one recording.");
     button(
         speed,
         "Upload notification settings",
@@ -635,12 +642,20 @@ final class SpeakrPanel {
         "Include personal recording details",
         "Add available caller names and numbers, participants, marker labels, device names and"
             + " media credits to Speakr. Only enable this for a trusted destination.");
+    toggle(
+        meta,
+        "autoFolders",
+        true,
+        "Organize by source folder",
+        "Mixes go into AudioScope. Each scanned folder uses its name on Speakr, including files"
+            + " from subfolders. Missing personal folders are created. An override takes"
+            + " priority.");
     edit(
         meta,
         "destination",
-        "Speakr folder",
-        "Use a unique existing name. Blank uses server defaults for small files. Large files need"
-            + " an explicit folder. Shared folders can expose recordings to other people.");
+        "Folder override",
+        "Leave blank for automatic folders. Enter one existing Speakr folder name to send all"
+            + " sources there. Shared folders can expose recordings to others.");
     edit(
         meta,
         "language",
@@ -772,13 +787,64 @@ final class SpeakrPanel {
         .show();
   }
 
+  private Button compact(String title, boolean primary, Runnable action) {
+    Button b = Ui.button(a, title, primary, action);
+    b.setTextSize(sp(14));
+    b.setMinWidth(0);
+    b.setMinimumWidth(0);
+    b.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
+    return b;
+  }
+
+  private void pair(LinearLayout host, Button left, Button right) {
+    LinearLayout line = row(a);
+    LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(0, -2, 1);
+    first.setMarginEnd(dp(a, 8));
+    line.addView(left, first);
+    line.addView(right, new LinearLayout.LayoutParams(0, -2, 1));
+    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+    params.topMargin = dp(a, 8);
+    host.addView(line, params);
+  }
+
+  private void scanChoices() {
+    Map<String, Runnable> actions = new LinkedHashMap<>();
+    actions.put("Scan saved mixes", () -> SpeakrScan.manual(true));
+    if (SpeakrScan.roots().isEmpty()) actions.put("Choose folders in Settings", setup);
+    else actions.put("Scan selected folders", () -> SpeakrScan.manual(false));
+    if (SpeakrScan.automatic() && !displayedPause)
+      actions.put(
+          "Run automatic rules now",
+          () -> {
+            SpeakrJobs.now();
+            toast("Scan requested. Your charging rule applies.");
+          });
+    new AlertDialog.Builder(a)
+        .setTitle("Find recordings")
+        .setItems(
+            actions.keySet().toArray(new String[0]),
+            (dialog, index) -> new ArrayList<>(actions.values()).get(index).run())
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
   void dashboard() {
     LinearLayout header = row(a);
     TextView h = text("Speakr", 22, INK);
     h.setTypeface(null, Typeface.BOLD);
-    header.addView(h, new LinearLayout.LayoutParams(0, -2, 1));
-    header.addView(Ui.button(a, "Settings", false, setup));
-    body.addView(header);
+    LinearLayout heading = column(a);
+    heading.addView(h);
+    if (ready()) {
+      TextView account =
+          text(prefs().getString("account", "").replaceFirst("^https://", ""), 13, MUTED);
+      account.setSingleLine(true);
+      account.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      heading.addView(account);
+    }
+    header.setPadding(0, 0, 0, dp(a, 10));
+    header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+    header.addView(compact("Settings", false, setup), new LinearLayout.LayoutParams(-2, -2));
+    body.addView(header, new LinearLayout.LayoutParams(-1, -2));
     if (!ready()) {
       LinearLayout box = group("Connect your server");
       info(
@@ -788,83 +854,101 @@ final class SpeakrPanel {
       button(box, "Set up Speakr", setup);
       return;
     }
-    LinearLayout hero = group(prefs().getString("account", "Speakr"));
+    LinearLayout hero = card(a);
+    body.addView(hero);
+    LinearLayout top = row(a);
     status = text("", 16, accent);
-    hero.addView(status);
-    bar = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
-    hero.addView(bar, new LinearLayout.LayoutParams(-1, dp(a, 8)));
-    totals = text("", 14, INK);
-    hero.addView(totals);
-    info(
-        hero,
+    status.setTypeface(null, Typeface.BOLD);
+    String rules =
         (prefs().getBoolean("wifi", true) ? "Wi-Fi only" : "Any network")
-            + (prefs().getBoolean("charging", false) ? " · Charging only" : "")
-            + (prefs().getBoolean("calls", false) ? " · Auto calls" : "")
-            + (prefs().getBoolean("folders", false) ? " · Auto folders" : ""));
-    info(
-        hero,
-        (SpeakrJobs.directOnly() ? "Foreground only" : "Background enabled")
-            + " · "
-            + prefs().getInt("parallel", 2)
-            + " simultaneous"
+            + (prefs().getBoolean("charging", false) ? " · Charging" : "")
+            + (SpeakrJobs.directOnly() ? " · Foreground only" : "")
             + (prefs().getBoolean("shortFilter", false)
-                ? " · bulk minimum " + prefs().getInt("seconds", 60) + " s"
-                : ""));
+                ? " · Bulk minimum " + prefs().getInt("seconds", 60) + " s"
+                : "");
+    LinearLayout stateBox = column(a);
+    stateBox.addView(status);
+    stateBox.addView(text(rules, 12, MUTED));
+    top.addView(stateBox, new LinearLayout.LayoutParams(0, -2, 1));
     boolean pause = displayedPause = prefs().getBoolean("paused", false);
-    button(
-        hero,
-        pause ? "Resume uploads" : "Pause uploads",
-        () -> {
-          SpeakrJobs.reset();
-          prefs().edit().putBoolean("paused", !pause).apply();
-          SpeakrJobs.schedule();
-          render.run();
-        });
-    LinearLayout scan = group("Find recordings");
-    info(scan, "Choose one file to skip size and length limits, or scan and review a batch.");
-    button(
-        scan,
-        "Choose one file",
-        () ->
-            a.startActivityForResult(
-                new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .setType("*/*")
-                    .addCategory(Intent.CATEGORY_OPENABLE)
-                    .putExtra(
-                        Intent.EXTRA_MIME_TYPES,
-                        new String[] {
-                          "audio/*", "video/*", "application/ogg", "application/octet-stream"
-                        })
-                    .addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),
-                FILE));
-    button(scan, "Scan saved mixes", () -> SpeakrScan.manual(true));
-    button(
-        scan,
-        SpeakrScan.roots().isEmpty() ? "Choose folders in Settings" : "Scan selected folders",
-        () -> {
-          if (SpeakrScan.roots().isEmpty()) setup.run();
-          else SpeakrScan.manual(false);
-        });
-    if (SpeakrScan.automatic() && !pause)
-      button(
-          scan,
-          "Run automatic rules now",
-          () -> {
-            SpeakrJobs.now();
-            toast("Scan requested. Your charging rule applies.");
-          });
+    Button pauseButton =
+        compact(
+            pause ? "Resume" : "Pause",
+            false,
+            () -> {
+              SpeakrJobs.reset();
+              prefs().edit().putBoolean("paused", !pause).apply();
+              SpeakrJobs.schedule();
+              render.run();
+            });
+    pauseButton.setContentDescription(pause ? "Resume uploads" : "Pause uploads");
+    top.addView(pauseButton, new LinearLayout.LayoutParams(-2, -2));
+    hero.addView(top);
+    bar = meter(hero);
+    transfers = column(a);
+    hero.addView(transfers);
+    LinearLayout stats = row(a);
+    String[] labels = {"Queued", "Review", "Failed"};
+    int[] positions = {2, 1, 5};
+    for (int i = 0; i < 3; i++) {
+      LinearLayout cell = column(a);
+      cell.setGravity(Gravity.CENTER);
+      counts[i] = text("0", 19, INK);
+      counts[i].setTypeface(null, Typeface.BOLD);
+      cell.addView(counts[i], new LinearLayout.LayoutParams(-2, -2));
+      cell.addView(text(labels[i], 13, MUTED), new LinearLayout.LayoutParams(-2, -2));
+      int pos = positions[i];
+      cell.setOnClickListener(v -> stateFilter.setSelection(pos));
+      cell.setMinimumHeight(dp(a, 54));
+      stats.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+      if (i < 2) {
+        View divider = new View(a);
+        divider.setBackgroundColor(0xff51435e);
+        stats.addView(divider, new LinearLayout.LayoutParams(dp(a, 1), dp(a, 30)));
+      }
+    }
+    hero.addView(stats);
+    totals = text("", 13, MUTED);
+    totals.setGravity(Gravity.CENTER);
+    hero.addView(totals);
+    LinearLayout actions = column(a);
+    body.addView(actions);
+    pair(
+        actions,
+        compact(
+            "Choose file",
+            true,
+            () ->
+                a.startActivityForResult(
+                    new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .setType("*/*")
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .putExtra(
+                            Intent.EXTRA_MIME_TYPES,
+                            new String[] {
+                              "audio/*", "video/*", "application/ogg", "application/octet-stream"
+                            })
+                        .addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),
+                    FILE)),
+        compact("Scan…", false, this::scanChoices));
+    pair(
+        actions,
+        compact("Check hashes", false, () -> maintain(false)),
+        compact("Fill metadata", false, () -> maintain(true)));
     summary = text("", 13, MUTED);
-    scan.addView(summary);
-    info(
-        body,
-        "Tap a file to queue, skip, retry or manage duplicates. Uploaded means Speakr accepted the"
-            + " audio.");
+    actions.addView(summary);
+    maintenanceStatus = text("", 13, MUTED);
+    actions.addView(maintenanceStatus);
+    maintenanceBar = meter(actions);
+    stopWork = Ui.button(a, "Stop library check", false, SpeakrMaintenance::cancel);
+    actions.addView(stopWork);
+    actions.setPadding(0, 0, 0, dp(a, 8));
     LinearLayout line = row(a);
     line.addView(text("Upload queue", 17, INK), new LinearLayout.LayoutParams(0, -2, 1));
     String[] states = {"All", "Review", "Queued", "Uploaded", "Duplicate", "Failed", "Skipped"};
-    Spinner spinner = Ui.spinner(a, states, 0);
+    Spinner spinner = stateFilter = Ui.spinner(a, states, 0);
     spinner.setOnItemSelectedListener(
         new AdapterView.OnItemSelectedListener() {
           public void onNothingSelected(AdapterView<?> p) {}
@@ -875,7 +959,7 @@ final class SpeakrPanel {
             seen = -1;
           }
         });
-    line.addView(spinner);
+    line.addView(spinner, new LinearLayout.LayoutParams(-2, -2));
     body.addView(line);
     items = column(a);
     body.addView(items);
@@ -883,26 +967,93 @@ final class SpeakrPanel {
     SpeakrJobs.schedule();
   }
 
+  private void maintain(boolean repair) {
+    if (SpeakrMaintenance.current != null) {
+      toast("A library check is running.");
+      return;
+    }
+    confirm(
+        repair ? "Fill missing metadata?" : "Check every listed file?",
+        repair
+            ? "Update hash-matched upload history on Speakr using your current privacy settings."
+                + " AudioScope appends missing recording details to notes and fills blank titles,"
+                + " dates and participants. Existing values stay in place. Audio is not sent."
+            : "Read local files and compare SHA-256 references on Speakr. Missing uploads return to"
+                + " Review. This does not send audio, move recordings or edit Speakr.",
+        repair ? "Fill metadata" : "Check hashes",
+        () -> SpeakrMaintenance.start(repair));
+  }
+
+  private ProgressBar meter(LinearLayout host) {
+    ProgressBar progress = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
+    progress.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
+    progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(accent));
+    host.addView(progress, new LinearLayout.LayoutParams(-1, dp(a, 12)));
+    return progress;
+  }
+
+  private void paint(ProgressBar p, int value) {
+    p.setIndeterminate(value < 0);
+    if (value >= 0) p.setProgress(value, value >= p.getProgress());
+  }
+
+  private void progress() {
+    SpeakrMaintenance work = SpeakrMaintenance.current;
+    maintenanceStatus.setText(work == null ? prefs().getString("maintenance", "") : work.progress);
+    maintenanceStatus.setVisibility(maintenanceStatus.length() == 0 ? View.GONE : View.VISIBLE);
+    maintenanceBar.setVisibility(work == null ? View.GONE : View.VISIBLE);
+    stopWork.setVisibility(work == null ? View.GONE : View.VISIBLE);
+    if (work != null) paint(maintenanceBar, work.percent);
+    Map<Long, SpeakrTransfer> active = new TreeMap<>(SpeakrTransfer.active);
+    status.setText(
+        active.size() == 1
+            ? (active.values().iterator().next().finishingSince != 0
+                ? "Finalizing on Speakr"
+                : "Current upload")
+            : SpeakrJobs.description());
+    bar.setVisibility(active.size() > 1 ? View.VISIBLE : View.GONE);
+    if (active.size() > 1) paint(bar, SpeakrJobs.percent());
+    if (!details.keySet().equals(active.keySet())) {
+      transfers.removeAllViews();
+      details.clear();
+      meters.clear();
+      for (SpeakrTransfer t : active.values()) {
+        TextView name = text(t.item.title, 14, INK);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        transfers.addView(name);
+        meters.put(t.item.id, meter(transfers));
+        TextView detail = text("", 13, MUTED);
+        detail.setPadding(0, 0, 0, dp(a, 10));
+        transfers.addView(detail);
+        details.put(t.item.id, detail);
+      }
+    }
+    for (SpeakrTransfer t : active.values()) {
+      details.get(t.item.id).setText(t.description());
+      paint(meters.get(t.item.id), t.percent);
+    }
+  }
+
   void update() {
     if (items == null || android.os.SystemClock.elapsedRealtime() < next) return;
-    next = android.os.SystemClock.elapsedRealtime() + 700;
+    next = android.os.SystemClock.elapsedRealtime() + 240;
     boolean paused = prefs().getBoolean("paused", false);
     if (paused != displayedPause) {
       render.run();
       return;
     }
-    status.setText(SpeakrJobs.description());
-    bar.setVisibility(SpeakrJobs.busy() ? View.VISIBLE : View.GONE);
-    bar.setProgress(SpeakrJobs.percent());
+    progress();
     for (Map.Entry<Long, TextView> row : live.entrySet()) {
       SpeakrTransfer t = SpeakrTransfer.active.get(row.getKey());
-      if (t != null) row.getValue().setText(t.phase + " · " + t.percent + "%");
+      if (t != null) row.getValue().setText(t.queueLabel());
     }
     long time = prefs().getLong("scanTime", 0);
     summary.setText(
         SpeakrScan.running.get()
             ? SpeakrScan.progress
             : time == 0 ? "" : TimeDisplay.date(time) + "\n" + prefs().getString("summary", ""));
+    summary.setVisibility(summary.length() == 0 ? View.GONE : View.VISIBLE);
     int rev = revision.get();
     if (seen == rev) return;
     seen = rev;
@@ -915,14 +1066,12 @@ final class SpeakrPanel {
       while (c.moveToNext()) count.put(c.getString(0), c.getInt(1));
     }
     int review = count.getOrDefault("Review", 0), failed = count.getOrDefault("Failed", 0);
+    counts[0].setText(String.valueOf(count.getOrDefault("Queued", 0)));
+    counts[1].setText(String.valueOf(review));
+    counts[2].setText(String.valueOf(failed));
+    counts[2].setTextColor(failed > 0 ? RED : INK);
     totals.setText(
-        review
-            + " to review · "
-            + count.getOrDefault("Queued", 0)
-            + " queued · "
-            + failed
-            + " failed\n"
-            + count.getOrDefault("Uploaded", 0)
+        count.getOrDefault("Uploaded", 0)
             + " uploaded · "
             + count.getOrDefault("Duplicate", 0)
             + " duplicates");
@@ -931,6 +1080,10 @@ final class SpeakrPanel {
           Ui.button(a, "Queue all " + review + " for upload", true, () -> batch("Review", review)));
     if (failed > 0 && (filter == null || filter.equals("Failed")))
       button(items, "Retry failed (" + failed + ")", () -> batch("Failed", failed));
+    if (items.getChildCount() > 0) {
+      View spacer = new View(a);
+      items.addView(spacer, new LinearLayout.LayoutParams(-1, dp(a, 8)));
+    }
     List<Item> rows = db().list(filter, 21, page * 20);
     if (rows.isEmpty() && page == 0)
       info(items, "No matching files. Scans and uploads appear here.");
@@ -945,13 +1098,17 @@ final class SpeakrPanel {
     for (int i = 0; i < Math.min(20, rows.size()); i++) {
       Item item = rows.get(i);
       LinearLayout box = groupInQueue();
-      box.addView(text(item.title, 15, INK));
+      TextView title = text(item.title, 15, INK);
+      title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+      title.setMaxLines(2);
+      title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+      box.addView(title);
       info(
           box,
-          (item.mix() ? "Call / recording mix" : SpeakrScan.label(item.source))
+          (item.mix() ? "Mix" : SpeakrScan.label(item.source))
               + " · "
               + android.text.format.Formatter.formatFileSize(a, item.size)
-              + "\n"
+              + " · "
               + TimeDisplay.date(item.date));
       TextView state =
           text(
@@ -960,16 +1117,15 @@ final class SpeakrPanel {
               item.state.equals("Failed") ? RED : accent);
       live.put(item.id, state);
       box.addView(state);
+      SpeakrTransfer running = SpeakrTransfer.active.get(item.id);
+      if (running != null) state.setText(running.queueLabel());
       if (item.individual && item.state.equals("Queued"))
         info(box, "Individual upload · no size or length filter");
       if (!item.message.isBlank()) info(box, item.message);
-      if (SpeakrSlices.needed(item.size)
+      if (running == null
+          && SpeakrSlices.needed(item.size)
           && (item.state.equals("Queued") || item.state.equals("Failed")))
-        info(
-            box,
-            item.checkpoint.isEmpty()
-                ? "Chunked upload · over 99 MB"
-                : "Saved upload · checks progress with Speakr");
+        state.append(item.checkpoint.isEmpty() ? " · Chunked" : " · Resume saved");
       box.setFocusable(true);
       box.setOnClickListener(v -> actions(item));
     }

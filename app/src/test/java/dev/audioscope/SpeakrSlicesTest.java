@@ -13,7 +13,8 @@ public class SpeakrSlicesTest {
     assertFalse(SpeakrSlices.needed(99_000_000L));
     assertTrue(SpeakrSlices.needed(99_000_001L));
     assertTrue(SpeakrSlices.needed(3_000_000_000L));
-    assertEquals(8388608, SpeakrSlices.size(16777216));
+    assertEquals(16777216, SpeakrSlices.size(33554432));
+    assertEquals(8388608, SpeakrSlices.size(8388608));
     assertEquals(123456, SpeakrSlices.size(123456));
     assertThrows(SpeakrApi.Problem.class, () -> SpeakrSlices.size(0));
   }

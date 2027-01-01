@@ -60,6 +60,32 @@ final class SpeakrScan {
     return new LinkedHashSet<>(prefs().getStringSet("roots", Collections.emptySet()));
   }
 
+  static String destinationName(String root) throws SpeakrApi.Problem {
+    Uri tree = Uri.parse(root);
+    String document = DocumentsContract.getTreeDocumentId(tree);
+    Uri dir = DocumentsContract.buildDocumentUriUsingTree(tree, document);
+    String name = "";
+    try (Cursor c =
+        ScopeApp.app
+            .getContentResolver()
+            .query(dir, new String[] {Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0).strip();
+    } catch (RuntimeException ignored) {
+    }
+    if (name.isEmpty() && document.contains(":"))
+      name =
+          document
+              .substring(Math.max(document.lastIndexOf('/'), document.lastIndexOf(':')) + 1)
+              .strip();
+    if (name.isEmpty()
+        || name.codePointCount(0, name.length()) > 50
+        || name.matches(".*[\\p{Cntrl}].*"))
+      throw new SpeakrApi.Problem(
+          "Speakr needs a folder name of 1–50 characters. Set a folder override in Settings.",
+          false);
+    return name;
+  }
+
   static String label(String root) {
     if (root.equals("single")) return "Selected file";
     return prefs().getString(root, Uri.parse(root).getLastPathSegment());

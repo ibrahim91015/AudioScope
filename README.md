@@ -1,8 +1,8 @@
 # AudioScope
 
-An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.6.2**.
+An offline Android recording app with a dark purple Material 3 interface, selectable accents, live source meters, and separate audio tracks. Android 13+. Package `dev.audioscope`. Version **0.6.3**.
 
-**Optional Speakr uploads** are off by default. Open Settings → Speakr uploads to connect a server, review saved mixes, select folders and file types, configure background transfers and manage duplicates. Version 0.6.2 adds resumable Speakr uploads above 99 MB, richer recording metadata, a fallback duration reader and individual uploads that bypass local size and duration limits. See the [Speakr guide](docs/SPEAKR.md).
+**Optional Speakr uploads** are off by default. Open Settings → Speakr uploads to connect a server, review saved mixes, select folders and file types, configure background transfers and manage duplicates. Version 0.6.3 adds per-file transfer and assembly progress, larger chunks, automatic personal folders, hash checks and a tool to fill missing recording metadata. See the [Speakr guide](docs/SPEAKR.md).
 
 **Delete a recording** from Sessions by opening its detail page and tapping **Delete recording**. Confirm to remove the tracks, mixes, verified exported copies, metadata and related app history. See [deletion scope and recovery options](docs/RELEASE-0.5.3.md).
 

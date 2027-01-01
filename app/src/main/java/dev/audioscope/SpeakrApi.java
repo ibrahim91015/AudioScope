@@ -20,6 +20,15 @@ final class SpeakrApi {
     }
   }
 
+  static final class SlowDown extends Problem {
+    final int seconds;
+
+    SlowDown(int seconds) {
+      super("Speakr is rate limiting requests. Try again later.", true);
+      this.seconds = seconds > 0 && seconds <= 300 ? seconds : 61;
+    }
+  }
+
   private final SpeakrAccount account;
 
   interface Connection {
@@ -73,6 +82,7 @@ final class SpeakrApi {
   private Object read(HttpsURLConnection c) throws Exception {
     boolean slice = c.getURL().getPath().contains("/upload/session");
     int status = c.getResponseCode();
+    if (status == 429) throw new SlowDown(c.getHeaderFieldInt("Retry-After", 61));
     if (slice && status == 403)
       throw new Problem(
           "Speakr refused chunk uploads. Check the gateway and session permissions. Speakr 0.12.21"
@@ -113,7 +123,7 @@ final class SpeakrApi {
     throw new Problem("Expected a Speakr response. Check your gateway.", false);
   }
 
-  private JSONObject get(String path) throws Exception {
+  JSONObject get(String path) throws Exception {
     HttpsURLConnection c = open(path);
     try {
       return response(c);
@@ -137,6 +147,7 @@ final class SpeakrApi {
             .getJSONArray("recordings");
     for (int i = 0; i < items.length(); i++) {
       JSONObject r = items.getJSONObject(i);
+      if (!r.optBoolean("audio_available", true)) continue;
       JSONArray refs = r.optJSONArray("external_refs");
       if (refs == null) continue;
       for (int j = 0; j < refs.length(); j++) {
@@ -176,6 +187,10 @@ final class SpeakrApi {
 
   interface Stage {
     void check(long bytes, String phase) throws IOException;
+
+    default void server(long bytes, String message, long since, int percent) throws IOException {
+      check(bytes, message);
+    }
   }
 
   JSONObject send(SpeakrQueue.Item item, String hash, SpeakrMetadata meta, Stage stage)
@@ -186,6 +201,7 @@ final class SpeakrApi {
     if (mime == null) mime = "application/octet-stream";
     Map<String, String> fields = meta.fields(hash);
     if (SpeakrSlices.needed(item.size)) return sliced(item, hash, name, mime, fields, stage);
+    route(item, fields);
     String boundary = "scope" + UUID.randomUUID().toString().replace("-", "");
     StringBuilder header = form(fields, boundary);
     byte[] first =
@@ -253,7 +269,7 @@ final class SpeakrApi {
     }
   }
 
-  private JSONObject json(String path, String method, JSONObject body) throws Exception {
+  JSONObject json(String path, String method, JSONObject body) throws Exception {
     return request(path, method, "application/json", body.toString().getBytes(UTF_8));
   }
 
@@ -276,7 +292,52 @@ final class SpeakrApi {
     }
   }
 
-  private long folder(String name) throws Exception {
+  private static final Object folderLock = new Object();
+
+  // Explicit destinations keep their existing meaning. An inferred name must never select a
+  // same-named team folder. Resolve by ID for both transports, and handle concurrent creation.
+  void route(SpeakrQueue.Item item, Map<String, String> fields) throws Exception {
+    String name = fields.remove("folder_name");
+    boolean auto = name == null;
+    if (auto) {
+      if (!SpeakrAccount.prefs().getBoolean("autoFolders", true) || item.source.equals("single"))
+        return;
+      name = item.mix() ? "AudioScope" : SpeakrScan.destinationName(item.source);
+    }
+    long id;
+    synchronized (folderLock) {
+      id = folder(name, auto);
+      if (id <= 0 && auto) {
+        try {
+          JSONObject created = json("folders", "POST", new JSONObject().put("name", name));
+          if (!personal(created) || !name.equals(created.optString("name")))
+            throw new Problem("Could not confirm the new personal folder.", false);
+          id = created.getLong("id");
+        } catch (Problem e) {
+          id = folder(name, true);
+          if (id <= 0) {
+            if (e.retry) throw e;
+            throw new Problem(
+                "Cannot create a personal Speakr folder. Check folder access and write permission"
+                    + " or set an existing folder in Settings.",
+                false);
+          }
+        }
+      }
+    }
+    if (id <= 0) throw new Problem("Check the exact Speakr folder name before uploading.", false);
+    fields.put("folder_id", Long.toString(id));
+    fields.put("strict", "true");
+  }
+
+  static boolean personal(JSONObject f) {
+    return f.isNull("group_id")
+        && f.isNull("user_role")
+        && !f.optBoolean("is_group_folder")
+        && !f.optBoolean("is_group");
+  }
+
+  private long folder(String name, boolean personalOnly) throws Exception {
     HttpsURLConnection c = open("folders");
     try {
       Object data = read(c);
@@ -285,22 +346,22 @@ final class SpeakrApi {
       long id = 0;
       for (int i = 0; i < folders.length(); i++) {
         JSONObject f = folders.getJSONObject(i);
-        if (!name.equals(f.optString("name"))) continue;
+        if (!name.equals(f.optString("name")) || personalOnly && !personal(f)) continue;
         if (id != 0)
           throw new Problem("Multiple Speakr folders have this name. Use a unique folder.", false);
         id = f.getLong("id");
       }
-      if (id <= 0) throw new Problem("Check the exact Speakr folder name before uploading.", false);
       return id;
     } finally {
       c.disconnect();
     }
   }
 
-  private JSONObject status(String path) throws Exception {
+  JSONObject status(String path) throws Exception {
     HttpsURLConnection c = open(path);
     try {
-      if (c.getResponseCode() == 404 || c.getResponseCode() == 410) return null;
+      int code = c.getResponseCode();
+      if (code == 404 || code == 410) return null;
       return response(c);
     } finally {
       c.disconnect();
@@ -310,10 +371,14 @@ final class SpeakrApi {
   // Persist the session before sending any bytes. Only Speakr's GET confirms the next byte
   // after a lost acknowledgement. A placeholder ID is not the final receipt on duplicate replay.
   static String pendingHash(SpeakrQueue.Item item) throws JSONException {
+    return savedHash(item, true);
+  }
+
+  static String savedHash(SpeakrQueue.Item item, boolean submittedOnly) throws JSONException {
     if (item.checkpoint.isEmpty()) return "";
     JSONObject saved = new JSONObject(item.checkpoint);
     String hash = saved.optString("hash");
-    return saved.has("submitted")
+    return (!submittedOnly || saved.has("submitted"))
             && hash.matches("[0-9a-f]{64}")
             && item.force.equals(saved.optString("nonce"))
         ? hash
@@ -353,8 +418,7 @@ final class SpeakrApi {
       }
     }
     if (state == null || "recording".equals(state.optString("status"))) {
-      String folderName = fields.remove("folder_name");
-      if (folderName != null) fields.put("folder_id", Long.toString(folder(folderName)));
+      route(item, fields);
     }
     if (state == null) {
       stage.check(0, "Starting chunk upload");
@@ -388,12 +452,13 @@ final class SpeakrApi {
     if (!"sliced_upload".equals(state.optString("kind"))
         || state.optLong("upload_total_bytes") != item.size)
       throw new Problem("Speakr session does not match this file.", false);
+    long parts = 1 + (item.size - 1) / saved.getInt("step");
     if ("recording".equals(state.optString("status"))) {
       int step = saved.getInt("step");
       if (step <= 0) throw new Problem("Invalid chunk size. Scan again.", false);
       long count = state.getLong("chunk_count");
       long received = state.getLong("bytes_received");
-      long parts = 1 + (item.size - 1) / step;
+      String[] label = {"Verifying saved chunks · " + count + " of " + parts};
       try (InputStream in = item.open()) {
         SpeakrSlices.send(
             in,
@@ -402,15 +467,27 @@ final class SpeakrApi {
             step,
             count,
             received,
-            (index, bytes, writer) -> chunk(path + "/chunks/" + index, bytes, writer),
-            n ->
-                stage.check(
-                    n, "Uploading chunk " + Math.min(parts, n / step + 1) + " of " + parts));
+            (index, bytes, writer) -> {
+              label[0] = "Uploading chunk " + index + " of " + parts;
+              long start = (long) (index - 1) * step;
+              stage.check(start, label[0]);
+              chunk(
+                  path + "/chunks/" + index,
+                  bytes,
+                  out -> {
+                    writer.write(out);
+                    stage.check(start + bytes, "Confirming chunk " + index + " of " + parts);
+                  });
+            },
+            n -> {
+              if (n < item.size) stage.check(n, label[0]);
+            });
       } catch (SpeakrSlices.InvalidData changed) {
         queue.checkpoint(item, "");
         throw changed;
       }
-      stage.check(item.size, "Finishing upload");
+      long submitted = System.currentTimeMillis();
+      stage.server(item.size, parts + " chunks received · starting assembly", submitted, -1);
       String boundary = "scope" + UUID.randomUUID().toString().replace("-", "");
       byte[] data =
           form(fields, boundary)
@@ -419,7 +496,7 @@ final class SpeakrApi {
               .append("--\r\n")
               .toString()
               .getBytes(UTF_8);
-      queue.checkpoint(item, saved.put("submitted", System.currentTimeMillis()).toString());
+      queue.checkpoint(item, saved.put("submitted", submitted).toString());
       JSONObject receipt =
           request(
               path + "/finalize-upload", "POST", "multipart/form-data; boundary=" + boundary, data);
@@ -428,13 +505,26 @@ final class SpeakrApi {
       queue.checkpoint(item, saved.toString());
       state = status(path);
     }
-    // Poll briefly, then release this worker while the server runs its ingest job.
-    for (int i = 0; state != null && "finalizing".equals(state.optString("status")) && i < 6; i++) {
-      stage.check(item.size, "Finishing on Speakr");
-      Thread.sleep(2000);
+    long since = saved.optLong("submitted", System.currentTimeMillis());
+    long placeholder = saved.optLong("placeholder");
+    for (int poll = 0;
+        state != null && "finalizing".equals(state.optString("status")) && poll < 26;
+        poll++) {
+      if (poll == 0)
+        stage.server(item.size, parts + " chunks received · checking Speakr", since, -1);
+      JSONObject job = null;
+      if (placeholder > 0) {
+        try {
+          job = get("recordings/" + placeholder + "/status");
+        } catch (IOException unavailable) {
+          if (stopped) throw unavailable;
+        }
+      }
+      stage.server(item.size, serverLabel(job, parts), since, serverPercent(job));
+      Thread.sleep(poll < 3 ? 1500 : 5000);
+      if (stopped) throw new InterruptedIOException();
       state = status(path);
     }
-    stage.check(item.size, "Finishing on Speakr");
     if (state == null)
       throw new Problem("Speakr session unavailable while checking the receipt.", true);
     String result = state.optString("status");
@@ -455,6 +545,7 @@ final class SpeakrApi {
     if (id <= 0) throw new Problem("Missing final recording ID. Check Speakr.", true);
     long original = saved.optLong("placeholder");
     boolean duplicate = original > 0 && id != original;
+    stage.server(item.size, "Saving metadata · recording #" + id, since, -1);
     String target = "recordings/" + id;
     // The web session pipeline consumes notes, dates, folder_id and language, but the
     // external reference and participants are v1-only. Never edit a replay's participants.
@@ -472,5 +563,34 @@ final class SpeakrApi {
           !(e instanceof Problem p) || p.retry);
     }
     return new JSONObject().put("id", id).put("duplicate_replay", duplicate);
+  }
+
+  static int serverPercent(JSONObject job) {
+    JSONObject progress = job == null ? null : job.optJSONObject("progress");
+    if (progress == null) return -1;
+    double fraction = progress.optDouble("fraction", Double.NaN);
+    if (Double.isNaN(fraction) && progress.optLong("total") > 0)
+      fraction = progress.optDouble("done", Double.NaN) / progress.optLong("total");
+    return fraction >= 0 && fraction <= 1 ? (int) (fraction * 100) : -1;
+  }
+
+  static String serverLabel(JSONObject job, long parts) {
+    String stage = job == null ? "" : job.optString("processing_stage", "");
+    if (stage.isBlank() || stage.equals("null"))
+      stage = job == null ? "" : job.optString("stage", "");
+    int position = job == null ? 0 : job.optInt("queue_position");
+    String action =
+        switch (stage) {
+          case "queued" -> "In Speakr queue" + (position > 0 ? " · position " + position : "");
+          case "assembling", "joining", "stitching" -> "Assembling audio";
+          case "converting" -> "Converting audio";
+          case "transcribing" -> "Transcription started · checking receipt";
+          case "completed" -> "Checking final receipt";
+          default -> "Waiting for Speakr to finish";
+        };
+    JSONObject p = job == null ? null : job.optJSONObject("progress");
+    if (p != null && p.optLong("total") > 0 && p.has("done"))
+      action += " · " + p.optLong("done") + "/" + p.optLong("total");
+    return action + " · " + parts + " chunks received";
   }
 }

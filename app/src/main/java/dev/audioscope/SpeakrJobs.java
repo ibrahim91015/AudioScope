@@ -53,6 +53,7 @@ public final class SpeakrJobs extends JobService {
     if (!visible() && directOnly()) {
       cancelScan();
       SpeakrScan.generation++;
+      SpeakrMaintenance.cancel();
       SpeakrTransfer.reset();
     }
     schedule();
@@ -70,6 +71,7 @@ public final class SpeakrJobs extends JobService {
 
   static void reset() {
     SpeakrScan.generation++;
+    SpeakrMaintenance.cancel();
     SpeakrTransfer.reset();
     main.removeCallbacks(pump);
     cancelScan();
@@ -190,23 +192,31 @@ public final class SpeakrJobs extends JobService {
   static int percent() {
     long weighted = 0, total = 0;
     for (SpeakrTransfer t : active.values()) {
-      total += t.item.size;
-      if (t.phase.startsWith("Uploading")
-          || t.phase.equals("Awaiting receipt")
-          || t.phase.startsWith("Finishing")) weighted += t.item.size * t.percent;
+      if (active.size() == 1) return t.percent;
+      if (t.sending && t.percent >= 0) {
+        total += t.item.size;
+        weighted += t.item.size * t.percent;
+      }
     }
-    return (int) (weighted / Math.max(1, total));
+    return total == 0 ? -1 : (int) (weighted / total);
   }
 
   static String description() {
     if (!allowed()) return "Paused";
     if (!busy()) return status;
-    int sending = 0;
-    for (SpeakrTransfer t : active.values()) if (t.phase.startsWith("Uploading")) sending++;
-    if (active.size() == 1)
-      for (SpeakrTransfer t : active.values())
-        return t.phase + (sending == 1 ? " · " + t.percent + "%" : "…");
-    return active.size() + " active · " + sending + " sending · " + percent() + "%";
+    int finalizing = 0, sending = 0;
+    for (SpeakrTransfer t : active.values()) {
+      if (active.size() == 1) return t.description();
+      if (t.finishingSince != 0) finalizing++;
+      else if (t.sending) sending++;
+    }
+    return active.size() + " active · " + sending + " sending · " + finalizing + " finishing";
+  }
+
+  static String notificationDetail() {
+    StringJoiner detail = new StringJoiner("\n");
+    if (active.size() > 1) for (SpeakrTransfer t : active.values()) detail.add(t.description());
+    return detail.toString();
   }
 
   private static void dispatch() {
@@ -237,10 +247,15 @@ public final class SpeakrJobs extends JobService {
     }
     if (due >= 0 && due <= now && block.isEmpty() && host) {
       int limit = Math.max(1, Math.min(4, prefs().getInt("parallel", 2)));
-      if (active.size() < limit) {
+      // Waiting for assembly does not consume an upload slot. Keep polling bounded.
+      int readers = 0;
+      for (SpeakrTransfer t : active.values()) if (t.finishingSince == 0) readers++;
+      if (readers < limit && active.size() < 8) {
         for (Item item : db().available(now, limit + active.size())) {
-          if (active.size() >= limit) break;
+          if (readers >= limit || active.size() >= 8) break;
+          if (active.containsKey(item.id)) continue;
           SpeakrTransfer.start(item, n);
+          readers++;
         }
       }
     }

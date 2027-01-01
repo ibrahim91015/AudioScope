@@ -15,7 +15,9 @@ import org.json.*;
 /** Uses an isolated emulator, generated PCM, and an in-memory Speakr endpoint. */
 @SuppressWarnings("deprecation")
 public class SpeakrChunkTest extends InstrumentationTestCase {
-  private int count, created;
+  private int count, created, polls, patches;
+  private boolean auditing, deleted, hasFolder;
+  private String notes = "My own notes";
   private long length, received;
   private String expected, form;
   private boolean finalized, linked, participant;
@@ -79,19 +81,82 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
     }
 
     public int getResponseCode() throws IOException {
+      if (responseCode < 0) responseCode = reply();
+      return responseCode;
+    }
+
+    int reply() throws IOException {
       String path = url.getPath();
       assertEquals("Bearer fixture", getRequestProperty("Authorization"));
       assertEquals("gateway", getRequestProperty("P-Access-Token"));
       try {
+        if (path.equals("/api/v1/recordings")) {
+          assertTrue(url.getQuery().contains("page=1"));
+          JSONArray rows = new JSONArray();
+          if (!deleted)
+            rows.put(
+                new JSONObject()
+                    .put("id", 94)
+                    .put("title", "New name")
+                    .put("folder", new JSONObject().put("name", "Moved"))
+                    .put("external_refs", new JSONArray().put(SpeakrMetadata.reference(expected))));
+          answer =
+              new JSONObject()
+                  .put("pagination", new JSONObject().put("page", 1).put("has_next", false))
+                  .put("recordings", rows)
+                  .toString();
+          return 200;
+        }
+        if (path.equals("/api/v1/recordings/94")) {
+          if (deleted) return 404;
+          if (method.equals("PATCH")) {
+            JSONObject update = new JSONObject(body.toString("UTF-8"));
+            assertFalse(update.has("title"));
+            assertFalse(update.has("participants"));
+            assertFalse(update.has("folder_id"));
+            assertFalse(update.has("meeting_date"));
+            notes = update.getString("notes");
+            patches++;
+            answer = "{\"success\":true}";
+          } else
+            answer =
+                new JSONObject()
+                    .put("id", 94)
+                    .put("title", "New name")
+                    .put("meeting_date", "2020-01-01")
+                    .put("participants", "Edited")
+                    .put("notes", notes)
+                    .put("external_refs", new JSONArray().put(SpeakrMetadata.reference(expected)))
+                    .toString();
+          return 200;
+        }
+        if (path.equals("/api/v1/recordings/12/status")) {
+          answer = "{\"processing_stage\":\"assembling\",\"progress\":{\"fraction\":0.45}}";
+          return 200;
+        }
         if (path.equals("/api/v1/recordings/upload")) {
           String multipart = body.toString("UTF-8");
           assertTrue(multipart.contains("Caller"));
           assertTrue(multipart.contains("file_last_modified"));
-          assertTrue(multipart.contains("folder_name"));
+          assertTrue(multipart.contains("folder_id"));
           assertTrue(multipart.contains("RIFF"));
           assertTrue(multipart.contains(expected));
           answer = "{\"id\":13}";
           return 201;
+        }
+        if (path.equals("/api/v1/folders") && auditing) {
+          if (method.equals("POST")) {
+            assertFalse(hasFolder);
+            hasFolder = true;
+            assertEquals("AudioScope", new JSONObject(body.toString("UTF-8")).getString("name"));
+            answer = "{\"id\":91,\"name\":\"AudioScope\",\"group_id\":null}";
+            return 201;
+          }
+          answer =
+              "[{\"id\":90,\"name\":\"AudioScope\",\"group_id\":3},{\"id\":93,\"name\":\"Trips\"}"
+                  + (hasFolder ? ",{\"id\":91,\"name\":\"AudioScope\"}" : "")
+                  + "]";
+          return 200;
         }
         if (path.equals("/api/v1/folders")) {
           answer = "[{\"id\":43,\"name\":\"Test\"}]";
@@ -119,7 +184,9 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
         if (path.equals("/upload/session/mock")) {
           answer =
               new JSONObject()
-                  .put("status", finalized ? "finalized" : "recording")
+                  .put(
+                      "status",
+                      finalized ? (polls++ == 0 ? "finalizing" : "finalized") : "recording")
                   .put("kind", "sliced_upload")
                   .put("chunk_count", count)
                   .put("bytes_received", received)
@@ -221,9 +288,26 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
       item = db().next();
       assertFalse(item.checkpoint.isEmpty());
       assertEquals(3, count);
+      java.util.List<String> phases = new java.util.ArrayList<>();
+      SpeakrApi.Stage progress =
+          new SpeakrApi.Stage() {
+            public void check(long bytes, String label) {
+              if (!phases.contains(label)) phases.add(label);
+            }
+
+            public void server(long bytes, String label, long since, int percent) {
+              phases.add(label + " " + percent);
+            }
+          };
       JSONObject receipt =
           new SpeakrApi(account, Endpoint::new)
-              .send(item, expected, new SpeakrMetadata(item), (n, phase) -> {});
+              .send(item, expected, new SpeakrMetadata(item), progress);
+      assertTrue(phases.contains("Uploading chunk 4 of 24"));
+      assertTrue(phases.contains("Confirming chunk 24 of 24"));
+      assertTrue(phases.toString(), phases.contains("Assembling audio · 24 chunks received 45"));
+      assertEquals(-1, SpeakrApi.serverPercent(new JSONObject()));
+      assertEquals(
+          25, SpeakrApi.serverPercent(new JSONObject("{\"progress\":{\"done\":2,\"total\":8}}")));
       assertEquals(12, receipt.getLong("id"));
       assertEquals(1, created);
       assertTrue(linked);
@@ -262,6 +346,36 @@ public class SpeakrChunkTest extends InstrumentationTestCase {
       assertEquals(
           13, api.send(item, expected, new SpeakrMetadata(item), (n, phase) -> {}).getInt("id"));
       assertEquals(1, created);
+      db().finish(item, expected, 13, false);
+      auditing = true;
+      prefs()
+          .edit()
+          .remove("destination")
+          .putString("sealed", "offline-fixture")
+          .putBoolean("wifi", false)
+          .commit();
+      for (int i = 0; i < 2; i++) {
+        java.util.Map<String, String> fields = new java.util.HashMap<>();
+        api.route(item, fields);
+        assertEquals("91", fields.get("folder_id"));
+      }
+      assertTrue(hasFolder);
+      assertEquals(
+          "Trips",
+          SpeakrScan.destinationName("content://example.invalid/tree/primary%3AMusic%2FTrips"));
+      new SpeakrMaintenance(false).execute(api);
+      SpeakrQueue.Item moved = db().list("Uploaded", 1, 0).get(0);
+      assertEquals(94L, moved.remote);
+      assertTrue(moved.message.contains("New name") && moved.message.contains("Moved"));
+      new SpeakrMaintenance(true).execute(api);
+      new SpeakrMaintenance(true).execute(api);
+      assertEquals(1, patches);
+      assertTrue(this.notes.startsWith("My own notes\n\nAudioScope"));
+      assertTrue(this.notes.contains(expected));
+      deleted = true;
+      new SpeakrMaintenance(false).execute(api);
+      assertEquals(0L, db().list("Review", 1, 0).get(0).remote);
+      assertNull(db().next());
     } finally {
       db().change("DELETE FROM files WHERE uri=?", audio.getPath());
       prefs().edit().clear().commit();

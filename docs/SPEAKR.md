@@ -1,4 +1,4 @@
-# Speakr uploads in AudioScope 0.6.2
+# Speakr uploads in AudioScope 0.6.3
 
 AudioScope starts with Speakr disabled. Open **Settings → Speakr uploads** and enable **Show Speakr tab**. Tools moves into the app header so the five bottom navigation labels still fit.
 
@@ -10,14 +10,14 @@ AudioScope seals the credentials with an Android Keystore key. It refuses redire
 
 ## Individual uploads and bulk rules
 
-**Speakr → Choose one file** opens Android's file picker, including files outside scanned folders. Choose a supported file and confirm. **Sessions → Send mix to Speakr** sends one finished mix. To retry one item in Review, Failed or Skipped, tap it and choose **Queue individually**. These actions bypass both the local maximum file size and minimum duration, even if Android cannot read the duration. An individually requested duplicate also bypasses these filters. Automatic retries and app restarts remember this choice.
+**Speakr → Choose file** opens Android's file picker, including files outside scanned folders. Choose a supported file and confirm. **Sessions → Send mix to Speakr** sends one finished mix. To retry one item in Review, Failed or Skipped, tap it and choose **Queue individually**. These actions bypass both the local maximum file size and minimum duration, even if Android cannot read the duration. An individually requested duplicate also bypasses these filters. Automatic retries and app restarts remember this choice.
 
 **Queue all**, **Retry failed**, folder scans and automatic uploads use the bulk rules. Scans exclude oversized files. The queue checks the current size and length limits before a bulk transfer. To override them, choose the individual action. Wi-Fi, charging, pause, duplicate checks, read permissions, file integrity and actual Speakr limits still apply to individual transfers. A large manual file uses the same chunked upload path.
 
 ## Choose what to send
 
 - **One recording** — Open Sessions, select the recording and tap **Send mix to Speakr**. This requires a finished mono or carrier mix. The default is WAV. Prefer encoded mix uses an existing M4A or WebM when available.
-- **Past mixes** — Use **Scan saved mixes**. Review files, tap an entry to queue or skip it, or queue all files awaiting review across all pages.
+- **Past mixes** — Use **Scan → Scan saved mixes**. Review files, tap an entry to queue or skip it, or queue all files awaiting review across all pages.
 - **Future calls** — Enable **Upload new automatic calls** to queue the preferred mix for calls recorded automatically after opt-in. Manually started recordings are excluded. If a session has no mix, use its exported tracks through a selected folder.
 - **Other audio** — Add one or more folders in the Android document picker. Select extensions, maximum file size and whether to include subfolders. Run a manual scan of one or all selected folders. No all-files permission is required. Some storage roots and app-private locations cannot be selected.
 - **Automatic folders** — This separate opt-in includes matching files already present by default. Turn on **Only new or modified files** first to set a cutoff. Mark a location **Manual scans only** to keep it out of automatic scans. Avoid overlapping roots because a parent can still include a child. Selecting your public recording folder can include individual microphone or call tracks. Selecting video formats transfers the whole file.
@@ -44,12 +44,26 @@ AudioScope compares SHA-256 hashes against successful local entries. Optional se
 
 ## Files over 99 MB
 
-AudioScope automatically uses [Speakr sliced file sessions](https://github.com/murtaza-nasir/speakr/blob/v0.12.21/src/api/recording_sessions.py) above 99,000,000 bytes. At or below that size the normal v1 upload is used. A slice is a separate HTTPS request, capped at the smaller of 8 MiB and the limit Speakr announces. The gateway must forward both /upload/session and /api/v1. Speakr 0.12.21 and 0.12.22 require a full token for session endpoints. A token limited to read and upload still works for normal files. A full token has broad access, so use it only on a trusted device.
+AudioScope automatically uses [Speakr sliced file sessions](https://github.com/murtaza-nasir/speakr/blob/v0.12.21/src/api/recording_sessions.py) above 99,000,000 bytes. At or below that size the normal v1 upload is used. A slice is a separate HTTPS request, capped at the smaller of 16 MiB and the limit Speakr announces. The gateway must forward both /upload/session and /api/v1. Speakr 0.12.21 and 0.12.22 require a full token for session endpoints. A token limited to read and upload still works for normal files. A full token has broad access, so use it only on a trusted device.
 
 - In **Speakr → Failed**, use **Retry failed** to send previously failed files. You can also tap one entry to queue just that file. No rescan is needed for unchanged files.
 - The queue and notification show the chunk number. On retry, the phone checks the server byte count and chunk index. Local verification can reread the file, but only missing chunks cross the network. An expired incomplete session restarts. After submission the app checks the final ID before marking success. A retry of an accepted session can finish metadata without resending audio.
 - Speakr reassembles one original file. Storage quotas, processing limits and the server's maximum assembled file size still apply. A 1.57 GB recording needs enough space for both slices and assembly. If processing fails, check Speakr's jobs and upload limits.
-- Set a unique **Speakr folder** if placement matters. Large uploads resolve it to a folder ID. With no folder selected, sliced uploads use the library and may omit token-specific default tags or folders. The regular v1 route applies token defaults. Shared destinations may expose the recording to others.
+- Chunks within a single file are ordered. New transfers use up to twice the old chunk size when supported. Existing sessions keep their negotiated size. A saved hash lets a retry skip one full read. The app still verifies the complete file while streaming.
+- Each active file shows its current chunk, total chunks, bytes, speed and transfer percentage. The server assembly bar then uses Speakr's [job status](https://github.com/murtaza-nasir/speakr/blob/v0.12.21/src/api/api_v1.py#L1908-L1941). A moving bar means no measured percentage is available. Check the stage, elapsed time and queue position instead. Long jobs can briefly return to the queue for another status check. A waiting job frees a transfer slot, with up to eight total active workers.
+
+## Automatic Speakr folders
+
+Under **Settings → Speakr uploads**, **Organize by source folder** starts on. Mixes from AudioScope sessions go to a personal folder called **AudioScope**. A scan of a selected phone folder uses that folder's display name. For example, scanning Music/Interviews including subfolders sends matching files into **Interviews**. Two roots with the same name use the same destination. AudioScope reuses personal folders and creates missing ones, without choosing a same-named team folder. Speakr requires write permission to create folders and limits names to 50 characters.
+
+An existing **Folder override** takes precedence for all uploads. Clear it to use automatic organization. A single file picked outside a scan has no selected root. Without an override it follows server defaults, as do uploads with automatic folders off. The sliced path may omit token-specific default tags or folders. These rules apply to new uploads. They do not reorganize existing recordings.
+
+## Library tools
+
+Open **Speakr**. The two library actions sit below Choose file and Scan. These are manual actions for the connected account. Leave the app open for large libraries. Wi-Fi, charging and pause rules apply. Stop a check at any time and run it again later. Completed changes are retained. If Speakr rate limits requests, the tool waits and retries.
+
+- **Check hashes** reads the listed local files and compares SHA-256 values with the account's AudioScope external references and enabled Zoom references. Scan folders first to include newly discovered files. This checks stored fingerprints without downloading server audio. Previously uploaded entries can use a saved fingerprint if local audio is inaccessible. Renames and moves retain their match. A matching replacement updates the saved ID. Missing recording IDs and deleted audio return to Review for your decision. A server ID with no matching reference stays unverified. This action never queues audio or modifies Speakr.
+- **Fill metadata** checks Uploaded and Duplicate entries against the server again. For readable local files with a matching reference, it appends a missing AudioScope notes section and fills blank participant, date and title fields when available. The current personal details and title choices apply. Existing notes, titles, participants, dates and folders are preserved. No audio is uploaded. Run the hash check first if your local history is incomplete. Server-only files with no matching local audio or reference cannot be reconstructed. Avoid editing the same notes while a repair is running.
 
 ## What Speakr receives
 

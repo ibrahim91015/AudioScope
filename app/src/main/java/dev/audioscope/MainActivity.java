@@ -314,7 +314,9 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
           new LinearLayout.LayoutParams(-2, -2));
     Button history = button("Alerts", CARD, this::notificationHistory);
     history.setContentDescription("Notification history");
-    head.addView(history, new LinearLayout.LayoutParams(-2, -2));
+    LinearLayout.LayoutParams alertsLayout = new LinearLayout.LayoutParams(-2, -2);
+    if (cloud) alertsLayout.setMarginStart(dp(8));
+    head.addView(history, alertsLayout);
     root.addView(head);
     engine = text("Helper: " + ScopeApp.backend + " · tap to set up", 12, MUTED);
     engine.setOnClickListener(

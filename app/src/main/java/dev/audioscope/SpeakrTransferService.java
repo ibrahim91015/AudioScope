@@ -37,7 +37,11 @@ public final class SpeakrTransferService extends Service {
             ID,
             new Intent(c, Pause.class),
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    String details = SpeakrJobs.notificationDetail();
     return new Notification.Builder(c, "speakr")
+        .setStyle(
+            new Notification.BigTextStyle()
+                .bigText(details.isEmpty() ? message : message + "\n" + details))
         .setSmallIcon(R.drawable.ic_speakr)
         .setContentTitle("AudioScope · Speakr")
         .setContentText(message)

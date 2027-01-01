@@ -6,7 +6,7 @@ import java.security.MessageDigest;
 /** A Speakr slice is a separate POST, never HTTP chunked transfer encoding. */
 final class SpeakrSlices {
   static final long LIMIT = 99_000_000L;
-  static final int MAX = 8 * 1024 * 1024;
+  static final int MAX = 16 * 1024 * 1024;
 
   static boolean needed(long size) {
     return size > LIMIT;

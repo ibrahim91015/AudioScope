@@ -19,7 +19,7 @@ final class SpeakrQueue extends SQLiteOpenHelper {
   }
 
   private SpeakrQueue() {
-    super(ScopeApp.app, "speakr.db", null, 2);
+    super(ScopeApp.app, "speakr.db", null, 4);
     setWriteAheadLoggingEnabled(true);
   }
 
@@ -34,7 +34,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
         "CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,uri TEXT NOT"
             + " NULL UNIQUE,title TEXT,bytes INTEGER,modified INTEGER,stamp INTEGER,state"
             + " TEXT,message TEXT DEFAULT '',hash TEXT DEFAULT '',remote INTEGER DEFAULT 0,tries"
-            + " INTEGER DEFAULT 0,nonce TEXT DEFAULT '',notBefore INTEGER NOT NULL DEFAULT 0)");
+            + " INTEGER DEFAULT 0,nonce TEXT DEFAULT '',notBefore INTEGER NOT NULL DEFAULT 0,"
+            + " checkpoint TEXT NOT NULL DEFAULT '', individual INTEGER NOT NULL DEFAULT 0)");
     db.execSQL("CREATE INDEX states ON files(state,id)");
     indexes(db);
     db.execSQL("CREATE INDEX hashes ON files(hash)");
@@ -49,13 +50,18 @@ final class SpeakrQueue extends SQLiteOpenHelper {
   public void onUpgrade(SQLiteDatabase db, int oldVersion, int version) {
     if (oldVersion == 1)
       db.execSQL("ALTER TABLE files ADD COLUMN notBefore INTEGER NOT NULL DEFAULT 0");
+    if (oldVersion < 3)
+      db.execSQL("ALTER TABLE files ADD COLUMN checkpoint TEXT NOT NULL DEFAULT ''");
+    if (oldVersion < 4)
+      db.execSQL("ALTER TABLE files ADD COLUMN individual INTEGER NOT NULL DEFAULT 0");
     indexes(db);
   }
 
   static final class Item {
     final long id, size, modified, date, remote;
     final int tries;
-    final String source, uri, title, state, message, force;
+    final boolean individual;
+    final String source, uri, title, state, message, force, checkpoint;
 
     Item(Cursor c) {
       id = c.getLong(0);
@@ -70,6 +76,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
       remote = c.getLong(10);
       tries = c.getInt(11);
       force = c.getString(12);
+      checkpoint = c.getString(14);
+      individual = c.getInt(15) != 0;
     }
 
     String ext() {
@@ -104,7 +112,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
                   null,
                   null)) {
         if (c == null || !c.moveToFirst()) throw new FileNotFoundException();
-        if (c.getLong(0) != size || c.getLong(1) != modified)
+        if ((c.getLong(0) != size && !(source.equals("single") && c.getLong(0) <= 0))
+            || c.getLong(1) != modified)
           throw new SpeakrApi.Problem("File changed. Scan again before sending.", false);
       }
       InputStream in = ScopeApp.app.getContentResolver().openInputStream(Uri.parse(uri));
@@ -173,38 +182,63 @@ final class SpeakrQueue extends SQLiteOpenHelper {
 
   synchronized int add(
       String source, String uri, String title, long size, long modified, long date, boolean auto) {
+    return add(source, uri, title, size, modified, date, auto, false);
+  }
+
+  synchronized int add(
+      String source,
+      String uri,
+      String title,
+      long size,
+      long modified,
+      long date,
+      boolean auto,
+      boolean individual) {
     if (!SpeakrAccount.enabled() || size <= 0) return 0;
     SQLiteDatabase db = getWritableDatabase();
     try (Cursor c =
         db.rawQuery("SELECT bytes,modified FROM files WHERE uri=?", new String[] {uri})) {
-      if (c.moveToFirst() && size == c.getLong(0) && modified == c.getLong(1)) return 0;
+      if (c.moveToFirst() && size == c.getLong(0) && modified == c.getLong(1))
+        return individual && queueIndividual(uri) ? 1 : 0;
     }
     change(
-        "INSERT OR REPLACE INTO files(source,uri,title,bytes,modified,stamp,state)"
-            + " VALUES(?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO files(source,uri,title,bytes,modified,stamp,state,individual)"
+            + " VALUES(?,?,?,?,?,?,?,?)",
         source,
         uri,
         title,
         size,
         modified,
         date,
-        auto ? "Queued" : "Review");
+        auto || individual ? "Queued" : "Review",
+        individual ? 1 : 0);
     return 1;
   }
 
-  synchronized boolean queueReviewedMix(String uri) {
+  private boolean queueIndividual(String uri) {
     if (value(
-            "SELECT count(*) FROM files WHERE uri=? AND state IN ('Review','Skipped','Failed')",
+            "SELECT count(*) FROM files WHERE uri=? AND state IN"
+                + " ('Review','Skipped','Failed','Queued')",
             uri)
         == 0) return false;
     change(
-        "UPDATE files SET state='Queued',tries=0,notBefore=0,message='',nonce='' WHERE uri=?", uri);
+        "UPDATE files SET state='Queued',individual=1,tries=0,notBefore=0,message='' WHERE uri=?"
+            + " AND state IN ('Review','Skipped','Failed','Queued')",
+        uri);
     return true;
+  }
+
+  void checkpoint(Item item, String value) {
+    change(
+        "UPDATE files SET checkpoint=? WHERE id=? AND nonce=? AND state='Queued'",
+        value,
+        item.id,
+        item.force);
   }
 
   void finish(Item item, String hash, long server, boolean duplicate) {
     change(
-        "UPDATE files SET state=?,hash=?,remote=?,message='',nonce='' WHERE id=? AND"
+        "UPDATE files SET state=?,hash=?,remote=?,message='',nonce='',checkpoint='' WHERE id=? AND"
             + " state='Queued'",
         duplicate ? "Duplicate" : "Uploaded",
         hash,
@@ -214,7 +248,8 @@ final class SpeakrQueue extends SQLiteOpenHelper {
 
   void queue(Item item, boolean force) {
     change(
-        "UPDATE files SET state='Queued',message='',tries=0,notBefore=0,nonce=? WHERE id=?",
+        "UPDATE files SET state='Queued',individual=1,message='',tries=0,notBefore=0,nonce=? WHERE"
+            + " id=?",
         force ? UUID.randomUUID().toString().substring(0, 12) : item.force,
         item.id);
     SpeakrJobs.schedule();

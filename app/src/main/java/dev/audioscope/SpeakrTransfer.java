@@ -3,7 +3,6 @@ package dev.audioscope;
 import static dev.audioscope.SpeakrAccount.*;
 import static dev.audioscope.SpeakrQueue.*;
 
-import android.media.MediaMetadataRetriever;
 import android.net.*;
 import android.os.*;
 import java.io.*;
@@ -99,53 +98,58 @@ final class SpeakrTransfer implements Runnable {
     }
   }
 
-  private long duration() throws Exception {
-    if (item.mix() && item.ext().equals("wav")) {
-      try (WavFile.Reader info = new WavFile.Reader(new File(item.uri))) {
-        return info.frames * 1000 / info.rate;
-      }
-    }
-    try (MediaMetadataRetriever media = new MediaMetadataRetriever()) {
-      if (item.mix()) media.setDataSource(item.uri);
-      else media.setDataSource(ScopeApp.app, Uri.parse(item.uri));
-      return Long.parseLong(media.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
-    } catch (Exception unreadable) {
-      throw new SpeakrApi.Problem(
-          "Duration unavailable. Check the file or disable the minimum length filter.", false);
-    }
+  private boolean individualNow() {
+    return db().value(
+                "SELECT count(*) FROM files WHERE id=? AND individual=1", Long.toString(item.id))
+        > 0;
   }
 
   private void upload() throws Exception {
     check(0, "Checking length");
-    if (prefs().getBoolean("shortFilter", false)) {
+    String submitted = SpeakrApi.pendingHash(item);
+    long max = prefs().getInt("limit", 0) * 1048576L;
+    if (!item.individual && submitted.isEmpty() && max > 0 && item.size > max && !individualNow()) {
+      db().change(
+              "UPDATE files SET state='Skipped',message='Above bulk size limit. Queue individually"
+                  + " to send.',notBefore=0 WHERE id=? AND state='Queued' AND individual=0",
+              item.id);
+      return;
+    }
+    SpeakrMetadata metadata = new SpeakrMetadata(item);
+    if (!item.individual && submitted.isEmpty() && prefs().getBoolean("shortFilter", false)) {
       int seconds = prefs().getInt("seconds", 60);
-      long ms = duration();
-      if (ms <= 0)
-        throw new SpeakrApi.Problem("Could not determine duration. File not sent.", false);
-      if (ms < seconds * 1000L) {
+      long ms = metadata.duration;
+      if (ms <= 0 && !individualNow())
+        throw new SpeakrApi.Problem(
+            "Duration unavailable from both Android readers. Check the audio or disable Skip short"
+                + " recordings, or queue this file individually.",
+            false);
+      if (ms > 0 && ms < seconds * 1000L && !individualNow()) {
         check(0, "Checking length");
         db().change(
                 "UPDATE files SET state='Skipped',message=?,nonce='',notBefore=0 WHERE id=? AND"
-                    + " state='Queued'",
+                    + " state='Queued' AND individual=0",
                 "Below minimum of " + seconds + " s · " + ms / 1000 + " s",
                 item.id);
         return;
       }
     }
     String hash;
-    try (InputStream in = item.open()) {
-      long[] length = {0};
-      hash =
-          SpeakrApi.transfer(
-              in,
-              null,
-              n -> {
-                length[0] = n;
-                check(n, "Hashing");
-              });
-      if (length[0] != item.size)
-        throw new SpeakrApi.Problem("File size changed. Scan again.", false);
-    }
+    if (!submitted.isEmpty()) hash = submitted;
+    else
+      try (InputStream in = item.open()) {
+        long[] length = {0};
+        hash =
+            SpeakrApi.transfer(
+                in,
+                null,
+                n -> {
+                  length[0] = n;
+                  check(n, "Hashing");
+                });
+        if (length[0] != item.size)
+          throw new SpeakrApi.Problem("File size changed. Scan again.", false);
+      }
     CountDownLatch release = new CountDownLatch(1);
     CountDownLatch prior;
     while ((prior = hashes.putIfAbsent(hash, release)) != null) {
@@ -154,7 +158,7 @@ final class SpeakrTransfer implements Runnable {
     }
     try {
       check(0, "Checking duplicates");
-      if (item.force.isEmpty()) {
+      if (item.force.isEmpty() && submitted.isEmpty()) {
         long existing =
             db().value(
                     "SELECT COALESCE(MAX(remote),0) FROM files WHERE hash=? AND remote>0 AND state"
@@ -176,8 +180,15 @@ final class SpeakrTransfer implements Runnable {
       }
       if (api == null) connect();
       check(0, "Uploading");
-      JSONObject receipt =
-          api.send(item, hash, n -> check(n, n == item.size ? "Awaiting receipt" : "Uploading"));
+      JSONObject receipt = api.send(item, hash, metadata, this::check);
+      if (receipt == null) {
+        db().change(
+                "UPDATE files SET notBefore=?,message='Speakr is assembling the file. Checking"
+                    + " again shortly.' WHERE id=? AND state='Queued'",
+                System.currentTimeMillis() + 30000,
+                item.id);
+        return;
+      }
       db().finish(
               item,
               hash,
@@ -192,7 +203,10 @@ final class SpeakrTransfer implements Runnable {
   private void failed(Exception e) {
     if (obsolete() || !db().queued(item.id) || !SpeakrJobs.waiting(network).isEmpty()) return;
     boolean retry = e instanceof IOException;
-    String msg = "Connection interrupted";
+    String msg =
+        SpeakrSlices.needed(item.size)
+            ? "Connection interrupted. Retry to resume confirmed chunks."
+            : "Connection interrupted";
     if (e instanceof SpeakrApi.Problem p) {
       msg = p.getMessage();
       retry = p.retry;

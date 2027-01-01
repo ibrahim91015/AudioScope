@@ -19,7 +19,7 @@ import java.util.*;
 import org.json.*;
 
 final class SpeakrPanel {
-  static final int IMPORT = 901, TREE = 902;
+  static final int IMPORT = 901, TREE = 902, FILE = 903;
   final MainActivity a;
   final LinearLayout body;
   final Runnable render, setup, open;
@@ -276,6 +276,15 @@ final class SpeakrPanel {
                   }
                 });
           });
+    } else if (request == FILE && ready()) {
+      String account = prefs().getString("account", "");
+      confirm(
+          "Queue this file?",
+          "Send the original file to "
+              + account
+              + " regardless of size or length. Wi-Fi, charging and duplicate rules still apply.",
+          "Queue",
+          () -> single(uri, account));
     } else if (request == TREE) {
       Runnable add =
           () -> {
@@ -307,7 +316,85 @@ final class SpeakrPanel {
     }
   }
 
+  private void single(Uri uri, String account) {
+    int ticket = SpeakrScan.generation;
+    ScopeApp.IO.execute(
+        () -> {
+          ContentResolver resolver = a.getContentResolver();
+          String result;
+          try {
+            String name;
+            long size, modified;
+            try (Cursor c =
+                resolver.query(
+                    uri,
+                    new String[] {
+                      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      DocumentsContract.Document.COLUMN_SIZE,
+                      DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                    },
+                    null,
+                    null,
+                    null)) {
+              if (c == null || !c.moveToFirst()) throw new IOException();
+              name = c.getString(0);
+              size = c.getLong(1);
+              modified = c.getLong(2);
+            }
+            if (name == null
+                || !name.contains(".")
+                || !Arrays.asList(SpeakrScan.TYPES)
+                    .contains(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT))) {
+              a.runOnUiThread(() -> toast("Choose a supported audio or video file."));
+              return;
+            }
+            if (size <= 0) {
+              size = 0;
+              try (InputStream in = resolver.openInputStream(uri)) {
+                if (in == null) throw new IOException();
+                byte[] buffer = new byte[131072];
+                for (int n; (n = in.read(buffer)) != -1; ) {
+                  if (ticket != SpeakrScan.generation) return;
+                  size += n;
+                }
+              }
+              if (size == 0) throw new IOException();
+            }
+            synchronized (db()) {
+              if (ticket != SpeakrScan.generation
+                  || !ready()
+                  || !account.equals(prefs().getString("account", ""))) throw new IOException();
+              resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              int added =
+                  db().add(
+                          "single",
+                          uri.toString(),
+                          name,
+                          size,
+                          modified,
+                          modified > 0 ? modified : System.currentTimeMillis(),
+                          true,
+                          true);
+              result =
+                  added == 1
+                      ? "File queued for Speakr"
+                      : "Already uploaded. Open the entry to send another copy.";
+            }
+            SpeakrJobs.schedule();
+          } catch (Exception e) {
+            result =
+                "Could not queue this file. Choose a nonempty file with persistent read access.";
+          }
+          String message = result;
+          a.runOnUiThread(() -> toast(message));
+        });
+  }
+
   private void releaseFolders() {
+    try (Cursor c =
+        db().getReadableDatabase().rawQuery("SELECT uri FROM files WHERE source='single'", null)) {
+      while (c.moveToNext()) release(c.getString(0));
+    }
     for (String root : SpeakrScan.roots()) release(root);
   }
 
@@ -460,6 +547,10 @@ final class SpeakrPanel {
         speed,
         "Two files at a time by default. Higher settings use more bandwidth and may increase server"
             + " load. Transfers started here can continue with a progress notification.");
+    info(
+        speed,
+        "Files over 99 MB upload in parts up to 8 MiB each. Retry resumes from the last part Speakr"
+            + " confirms. You get one recording.");
     button(
         speed,
         "Upload notification settings",
@@ -476,7 +567,7 @@ final class SpeakrPanel {
         false,
         "Developer · foreground only",
         "Bypass Android scheduling for Speakr. Scans and transfers run only while AudioScope is"
-            + " open. Leaving the app interrupts unfinished files, which restart when you return."
+            + " open. Leaving the app interrupts unfinished files, which continue when you return."
             + " Wi-Fi and charging rules still apply.");
     LinearLayout limits = group("Transfer rules");
     toggle(
@@ -496,7 +587,7 @@ final class SpeakrPanel {
         "shortFilter",
         false,
         "Skip short recordings",
-        "Check the actual length before sending, including files already queued. Short files appear"
+        "Check bulk and automatic uploads only. Short files appear"
             + " in Skipped. Unreadable durations stay local under Failed.");
     button(
         limits, "Minimum length · " + prefs().getInt("seconds", 60) + " seconds", this::duration);
@@ -509,8 +600,8 @@ final class SpeakrPanel {
         " MiB");
     info(
         limits,
-        "Size and type filters apply to new scans. Pause uploads and skip queued files to exclude"
-            + " them.");
+        "Individual files and session mixes you select ignore size and length limits. Scans use"
+            + " size and type filters.");
     toggle(
         limits,
         "remote",
@@ -527,8 +618,9 @@ final class SpeakrPanel {
     LinearLayout meta = group("What Speakr receives");
     info(
         meta,
-        "Original audio, recording date and a fingerprint for duplicate detection. Speakr may"
-            + " transcribe or share according to its server rules.");
+        "Original file with embedded tags, date, audio properties, file fingerprint and available"
+            + " session, source and call app details. Speakr may transcribe or share according to"
+            + " its server rules.");
     toggle(
         meta,
         "titles",
@@ -536,12 +628,19 @@ final class SpeakrPanel {
         "Use local titles",
         "May include caller names, phone numbers or filenames. Otherwise use a date and a neutral"
             + " filename.");
+    toggle(
+        meta,
+        "identity",
+        false,
+        "Include personal recording details",
+        "Add available caller names and numbers, participants, marker labels, device names and"
+            + " media credits to Speakr. Only enable this for a trusted destination.");
     edit(
         meta,
         "destination",
         "Speakr folder",
-        "Exact existing name or blank for the server default. Shared folders can expose recordings"
-            + " to other people.");
+        "Use a unique existing name. Blank uses server defaults for small files. Large files need"
+            + " an explicit folder. Shared folders can expose recordings to other people.");
     edit(
         meta,
         "language",
@@ -709,7 +808,7 @@ final class SpeakrPanel {
             + prefs().getInt("parallel", 2)
             + " simultaneous"
             + (prefs().getBoolean("shortFilter", false)
-                ? " · minimum " + prefs().getInt("seconds", 60) + " s"
+                ? " · bulk minimum " + prefs().getInt("seconds", 60) + " s"
                 : ""));
     boolean pause = displayedPause = prefs().getBoolean("paused", false);
     button(
@@ -722,9 +821,24 @@ final class SpeakrPanel {
           render.run();
         });
     LinearLayout scan = group("Find recordings");
-    info(
+    info(scan, "Choose one file to skip size and length limits, or scan and review a batch.");
+    button(
         scan,
-        "Scan locally, then review files before sending. Automatic uploads follow your settings.");
+        "Choose one file",
+        () ->
+            a.startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(
+                        Intent.EXTRA_MIME_TYPES,
+                        new String[] {
+                          "audio/*", "video/*", "application/ogg", "application/octet-stream"
+                        })
+                    .addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),
+                FILE));
     button(scan, "Scan saved mixes", () -> SpeakrScan.manual(true));
     button(
         scan,
@@ -846,7 +960,16 @@ final class SpeakrPanel {
               item.state.equals("Failed") ? RED : accent);
       live.put(item.id, state);
       box.addView(state);
+      if (item.individual && item.state.equals("Queued"))
+        info(box, "Individual upload · no size or length filter");
       if (!item.message.isBlank()) info(box, item.message);
+      if (SpeakrSlices.needed(item.size)
+          && (item.state.equals("Queued") || item.state.equals("Failed")))
+        info(
+            box,
+            item.checkpoint.isEmpty()
+                ? "Chunked upload · over 99 MB"
+                : "Saved upload · checks progress with Speakr");
       box.setFocusable(true);
       box.setOnClickListener(v -> actions(item));
     }
@@ -882,8 +1005,8 @@ final class SpeakrPanel {
         "Queue",
         () -> {
           db().change(
-                  "UPDATE files SET state='Queued',tries=0,notBefore=0,message='' WHERE state=? AND"
-                      + " id<=?",
+                  "UPDATE files SET state='Queued',individual=0,tries=0,notBefore=0,message=''"
+                      + " WHERE state=? AND id<=?",
                   state,
                   lastId);
           SpeakrJobs.schedule();
@@ -903,7 +1026,9 @@ final class SpeakrPanel {
                   () -> db().queue(item, true)));
     } else {
       if (!item.state.equals("Queued"))
-        options.put("Queue for upload", () -> db().queue(item, false));
+        options.put("Queue individually · ignore size and length", () -> db().queue(item, false));
+      else if (!item.individual && !SpeakrTransfer.active.containsKey(item.id))
+        options.put("Ignore size and length for this file", () -> db().queue(item, false));
       if (!item.state.equals("Skipped"))
         options.put(
             "Skip this file",
@@ -922,6 +1047,7 @@ final class SpeakrPanel {
                     + " server copy stay in place.",
                 "Forget",
                 () -> {
+                  if (item.source.equals("single")) release(item.uri);
                   db().change("DELETE FROM files WHERE id=?", item.id);
                   SpeakrJobs.cancelMissing();
                 }));

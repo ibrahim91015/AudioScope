@@ -191,8 +191,9 @@ public final class SpeakrJobs extends JobService {
     long weighted = 0, total = 0;
     for (SpeakrTransfer t : active.values()) {
       total += t.item.size;
-      if (t.phase.equals("Uploading") || t.phase.equals("Awaiting receipt"))
-        weighted += t.item.size * t.percent;
+      if (t.phase.startsWith("Uploading")
+          || t.phase.equals("Awaiting receipt")
+          || t.phase.startsWith("Finishing")) weighted += t.item.size * t.percent;
     }
     return (int) (weighted / Math.max(1, total));
   }
@@ -201,7 +202,7 @@ public final class SpeakrJobs extends JobService {
     if (!allowed()) return "Paused";
     if (!busy()) return status;
     int sending = 0;
-    for (SpeakrTransfer t : active.values()) if (t.phase.equals("Uploading")) sending++;
+    for (SpeakrTransfer t : active.values()) if (t.phase.startsWith("Uploading")) sending++;
     if (active.size() == 1)
       for (SpeakrTransfer t : active.values())
         return t.phase + (sending == 1 ? " · " + t.percent + "%" : "…");

@@ -807,7 +807,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
 
   protected void onActivityResult(int r, int result, Intent data) {
     super.onActivityResult(r, result, data);
-    if (r == SpeakrPanel.IMPORT || r == SpeakrPanel.TREE) {
+    if (r == SpeakrPanel.IMPORT || r == SpeakrPanel.TREE || r == SpeakrPanel.FILE) {
       if (result == RESULT_OK && data != null && data.getData() != null)
         uploads().picked(r, data.getData());
       return;

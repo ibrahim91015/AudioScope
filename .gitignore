@@ -13,3 +13,4 @@ signing.properties
 *.ascope
 *.pin
 Show-AudioScope-Code.cmd
+.codex-attachments/

@@ -79,6 +79,25 @@ public class SpeakrDeliveryTest extends InstrumentationTestCase {
           1L, db().value("SELECT count(*) FROM files WHERE state='Skipped' AND title='short.wav'"));
       assertEquals(
           1L, db().value("SELECT count(*) FROM files WHERE state='Duplicate' AND remote=42"));
+      // A tap on a skipped item must bypass the same duration rule on the next worker.
+      // An existing local hash receipt lets the fixture reach duplicate detection offline.
+      String shortHash;
+      try (InputStream in = new FileInputStream(shortFile)) {
+        shortHash = SpeakrApi.transfer(in, null, n -> {});
+      }
+      db().change("UPDATE files SET hash=? WHERE uri='local-fixture'", shortHash);
+      db().queue(db().list("Skipped", 1, 0).get(0), false);
+      until(
+          "individual bypass",
+          () ->
+              db().value(
+                          "SELECT COUNT(*) FROM files WHERE title='short.wav' AND individual=1 AND"
+                              + " state='Duplicate'")
+                  == 1);
+      db().change("UPDATE files SET hash=? WHERE uri='local-fixture'", hash);
+      db().change(
+              "UPDATE files SET individual=0,remote=0,hash='',state='Skipped' WHERE"
+                  + " title='short.wav'");
       assertNull(ScopeApp.app.getSystemService(JobScheduler.class).getPendingJob(6102));
       assertNull(SpeakrTransferService.instance);
       ui(

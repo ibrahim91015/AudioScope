@@ -186,7 +186,7 @@ public final class LibraryPanel {
                         .setMessage(
                             "Send one finished mix to "
                                 + SpeakrAccount.prefs().getString("account", "Speakr")
-                                + " using your upload rules. The server copy will remain if you"
+                                + " regardless of size or duration. The server copy will remain if you"
                                 + " delete this session.")
                         .setNegativeButton("Cancel", null)
                         .setPositiveButton("Queue", (d, w) -> SpeakrScan.one(folder, activity))

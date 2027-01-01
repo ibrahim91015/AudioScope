@@ -61,6 +61,7 @@ final class SpeakrScan {
   }
 
   static String label(String root) {
+    if (root.equals("single")) return "Selected file";
     return prefs().getString(root, Uri.parse(root).getLastPathSegment());
   }
 
@@ -175,7 +176,9 @@ final class SpeakrScan {
         && (!data.optBoolean("automatic") || when < prefs().getLong("since", Long.MAX_VALUE)))
       return;
     File chosen = preferred(folder, data);
-    if (chosen == null || max > 0 && chosen.length() > max) {
+    // An automatic call also requests an immediate mix, but only the Sessions button is manual.
+    boolean individual = explicit && !background;
+    if (chosen == null || !individual && max > 0 && chosen.length() > max) {
       skipped++;
       return;
     }
@@ -198,11 +201,8 @@ final class SpeakrScan {
                   chosen.length(),
                   chosen.lastModified(),
                   when,
-                  explicit || background);
-      if (added == 0
-          && explicit
-          && !background
-          && SpeakrQueue.db().queueReviewedMix(chosen.getPath())) added = 1;
+                  explicit || background,
+                  individual);
       found += added;
     }
   }
@@ -218,7 +218,7 @@ final class SpeakrScan {
                 scan.found == 1
                     ? "Mix queued for Speakr"
                     : scan.skipped > 0
-                        ? "No finished mix within your size limit"
+                        ? "No finished mix available"
                         : "Already listed. Open Speakr to review or retry.";
             SpeakrJobs.schedule();
           } catch (Exception e) {
